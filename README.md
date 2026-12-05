@@ -375,9 +375,10 @@ must then still find `actions/upload-artifact@v4`, which that entry point names)
 - A runner reaches, on 443, the IronBee API and collector, the npm registry,
   Anthropic's API whenever fixing is on or the mode is local, Playwright's browser
   download in local mode, and, in platform mode with the application on the
-  runner, the verification tunnel's endpoint the API gives the run. It reaches
-  nodejs.org as well, unless the job's own `node` or the runner's tool cache has
-  a Node.js 22.16.0 or newer.
+  runner, the verification tunnel's endpoint the API gives the run. On Linux and
+  macOS it reaches nodejs.org as well, unless the job's own `node` or the
+  runner's tool cache has a Node.js 22.16.0 or newer. On Windows it downloads no
+  Node.js, so one of those two has to have it.
 - The server's entry point uploads the evidence and the application log with
   `actions/upload-artifact@v3.2.2`. That version gives no address, so the report
   has no download link and `artifacts_url` stays empty: find them among the
@@ -450,15 +451,15 @@ action commits a fix. The job's steps after the action find the same Node.js as
 before it, whether the action passed, failed or was cancelled. When the job's own
 `node` is 22.16.0 or newer, the action uses that one. Otherwise it takes a
 Node.js 22.16.0 or newer from the runner's tool cache, where `actions/setup-node`
-keeps the versions it installs, and prefers the newest 22 there. Failing that, it
-downloads the newest Node.js 22 from nodejs.org into the job's temporary
-directory and checks it against its published SHA-256. A runner with none of
-these and no route to nodejs.org needs Node.js 22 set up before the action, for
-example with `actions/setup-node`. The action installs its tools (the IronBee
-CLI, DevTools and Claude Code) into a directory of its own in the job's temporary
-directory, so `ironbee` and `claude` are not on the job's `PATH` after the
-action. Claude Code on the runner, in local mode and in the fix round, runs the
-commands it chooses itself on the action's Node.js.
+keeps the versions it installs, and prefers the newest 22 there. Failing that, on
+Linux and macOS it downloads the newest Node.js 22 from nodejs.org into the job's
+temporary directory and checks it against its published SHA-256, and on Windows
+it downloads none. A runner where none of these gives it one needs Node.js 22 set
+up before the action, for example with `actions/setup-node`. The action installs
+its tools (the IronBee CLI, DevTools and Claude Code) into a directory of its own
+in the job's temporary directory, so `ironbee` and `claude` are not on the job's
+`PATH` after the action. Claude Code on the runner, in local mode and in the fix
+round, runs the commands it chooses itself on the action's Node.js.
 
 ### With Custom Instructions
 

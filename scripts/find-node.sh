@@ -40,10 +40,24 @@ posix_path() {
   fi
 }
 
+# A directory of the action's own: under RUNNER_TEMP, the job's alone, and
+# outside a runner one made for this run, since a fixed name in a shared
+# temporary directory is one another user could create first and fill.
+own_directory() {
+  if [ -n "${RUNNER_TEMP:-}" ]; then
+    printf '%s\n' "$RUNNER_TEMP/$1"
+  else
+    mktemp -d "${TMPDIR:-/tmp}/$1.XXXXXX"
+  fi
+}
+
 # The action's global installs go to a prefix of its own, never the global
 # prefix of the job's Node.js, which may not be the runner user's to write.
 # npm puts their commands in its bin/, on Windows in the prefix itself.
-TOOLS="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ironbee-tools"
+if ! TOOLS="$(own_directory ironbee-tools)"; then
+  echo "::error::could not make a directory for the action's tools"
+  exit 1
+fi
 if [ "$OS" = win ]; then
   TOOLS_BIN="$(posix_path "$TOOLS")"
 else
@@ -144,12 +158,12 @@ fetch() {
 # A directory of the action's own, whole or not there at all: the build is
 # unpacked beside it and moved in only once it is checked and runs.
 download() {
-  local root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ironbee-node"
-  local work line expected file name actual
+  local root work line expected file name actual
   if [ -z "$OS" ] || [ -z "$ARCH" ] || [ "$OS" = win ]; then
     echo "::warning::this action downloads no Node.js for $(uname -s) on $(uname -m)"
     return 1
   fi
+  root="$(own_directory ironbee-node)" || return 1
   mkdir -p "$root" || return 1
   work="$(mktemp -d "$root/download.XXXXXX")" || return 1
   if ! fetch "$DIST/SHASUMS256.txt" "$work/SHASUMS256.txt"; then
@@ -171,9 +185,11 @@ download() {
     rm -rf "$work"
     return 1
   fi
+  # Anything but a SHA-256 is none: no tool, one that failed, or one that
+  # printed something else.
   actual="$(sha256_of "$work/$file")"
-  if [ -z "$actual" ]; then
-    echo "::warning::no SHA-256 tool (sha256sum, shasum or openssl) to check $file with, so it is not used"
+  if ! [[ "$actual" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "::warning::no SHA-256 of $file could be computed (tried sha256sum, shasum and openssl), so it is not used"
     rm -rf "$work"
     return 1
   fi
