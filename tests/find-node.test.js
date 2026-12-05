@@ -98,12 +98,13 @@ const NOWHERE = pathToFileURL(path.join(os.tmpdir(), 'find-node-no-such-dist')).
 
 /**
  * The script, run as the step runs it: what it wrote and printed. Without
- * `runnerTemp`, as outside a runner, with TMPDIR at `tmpdir`.
+ * `runnerTemp`, as outside a runner, with TMPDIR at `tmpdir`; with `reuse`,
+ * on the RUNNER_TEMP of an earlier run, as a later use in the same job.
  */
-function find({ jobBin = null, cache = null, distUrl = NOWHERE, toolsDir = TOOLS, runnerTemp: onRunner = true, tmpdir = null } = {}) {
+function find({ jobBin = null, cache = null, distUrl = NOWHERE, toolsDir = TOOLS, runnerTemp: onRunner = true, tmpdir = null, reuse = null } = {}) {
   const files = temporary('find-node-files-');
-  const runnerTemp = path.join(files, 'runner temp');
-  fs.mkdirSync(runnerTemp);
+  const runnerTemp = reuse || path.join(files, 'runner temp');
+  fs.mkdirSync(runnerTemp, { recursive: true });
   const output = path.join(files, 'output');
   const githubPath = path.join(files, 'path');
   fs.writeFileSync(output, '');
@@ -254,6 +255,35 @@ test('find node: with none cached, the official build is downloaded, checked aga
   assert.equal(versionOf(result.outputs.bin), 'v22.99.0');
   // Unpacked beside it and moved in: no download is left behind.
   assert.deepEqual(fs.readdirSync(root), [`node-v22.99.0-${OS}-${ARCH}`]);
+});
+
+// The action used twice in one job: the second use takes the first one's
+// download as it is, and a download that would fail then loses nothing.
+test('find node: a later use in the same job takes the Node.js an earlier one downloaded, and fetches nothing', () => {
+  const first = find({ distUrl: dist().url });
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+
+  const second = find({ reuse: first.runnerTemp, distUrl: NOWHERE });
+  assert.equal(second.status, 0, second.stdout + second.stderr);
+  assert.equal(second.outputs.bin, first.outputs.bin);
+  assert.match(second.stdout, /Node\.js 22\.99\.0 that this action downloaded earlier in the job/);
+  assert.equal(versionOf(second.outputs.bin), 'v22.99.0');
+  assert.deepEqual(fs.readdirSync(path.join(first.runnerTemp, 'ironbee-node')), [`node-v22.99.0-${OS}-${ARCH}`]);
+});
+
+test('find node: a leftover Node.js under the action\'s directory that does not run is not used', () => {
+  const runnerTemp = temporary('find-node-leftover-');
+  const leftover = path.join(runnerTemp, 'ironbee-node', `node-v22.50.0-${OS}-${ARCH}`, 'bin');
+  fs.mkdirSync(leftover, { recursive: true });
+  fs.writeFileSync(path.join(leftover, 'node'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+
+  const nothing = find({ reuse: runnerTemp, distUrl: NOWHERE });
+  assert.equal(nothing.status, 1);
+  assert.doesNotMatch(nothing.stdout, /downloaded earlier/);
+
+  const downloaded = find({ reuse: runnerTemp, distUrl: dist().url });
+  assert.equal(downloaded.status, 0, downloaded.stdout + downloaded.stderr);
+  assert.equal(downloaded.outputs.bin, path.join(runnerTemp, 'ironbee-node', `node-v22.99.0-${OS}-${ARCH}`, 'bin'));
 });
 
 test('find node: a download that does not match its SHA-256 is not used, and both values are named', () => {
