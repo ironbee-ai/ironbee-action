@@ -392,10 +392,11 @@ action commits a fix. The job's steps after the action find the same Node.js as
 before it, whether the action passed, failed or was cancelled. When the job's own
 `node` is 22.16.0 or newer, the action uses that one. Otherwise it takes a
 Node.js 22.16.0 or newer from the runner's tool cache, where `actions/setup-node`
-keeps the versions it installs, and prefers the newest 22 there. Failing that, on
-Linux and macOS it downloads the newest Node.js 22 from nodejs.org into the job's
-temporary directory and checks it against its published SHA-256, and on Windows
-it downloads none. A runner where none of these gives it one needs Node.js 22 set
+keeps the versions it installs, and prefers the newest 22 there. Failing that, it
+downloads the newest Node.js 22 from nodejs.org into the job's temporary directory
+and checks it against its published SHA-256. It downloads only where it can use
+nodejs.org's build: Linux and macOS, on x64 and arm64. Anywhere else, Windows
+included, it downloads none. A runner where none of these gives it one needs Node.js 22 set
 up before the action, for example with `actions/setup-node`. The action installs
 its tools (the IronBee CLI, DevTools and Claude Code) into a directory of its own
 in the job's temporary directory, so `ironbee` and `claude` are not on the job's
