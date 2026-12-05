@@ -14,6 +14,10 @@ Everything after the verdict is shared: the fix round, the commit, the PR, the r
 
 Platform mode skips every local-only setup step (Chromium, DevTools, MCP, `ironbee install`), which is most of the runner time.
 
+## A pull request from a fork
+
+Its `pull_request` run holds no secret, so the plan's `claim` output is `true` when that run has no `ironbee_api_key`, is on github.com, has a tunnel target, and `verification_mode` is `auto` or `platform`. Then the mode is platform, two steps make a masked proof (`claim-proof.js`) and upload the artifact its SHA-256 names (a `uses:` step, since a composite's `run:` step has no runtime token), and the CLI gets the proof as `IRONBEE_CLAIM_PROOF` in its environment, never in argv. A claimed run posts no comment and runs no fix round. `read-job.js` turns the four refusals that are the maintainer's settings or the platform's state (`NOT_ENABLED`, `LIMIT_REACHED`, `UNAVAILABLE`, `STALE_RUN`) into `claim_refusal` and a notice, and the gate lets those through. Every other fork run, a comment run included, is refused by the plan with what is missing.
+
 ## The application's own telemetry
 
 `app_start_command` and `app_restart_command` run with `IRONBEE_COLLECTOR_URL` (the
@@ -49,11 +53,13 @@ action.yml                # Composite action definition — steps only
 ghes/action.yml           # GitHub Enterprise Server entry point, generated from
                           #   action.yml by scripts/build-ghes-action.js
 scripts/
-  resolve-plan.js         # mode, target, port, repo binding, CLI flags, budget floor
+  resolve-plan.js         # mode, target, port, repo binding, CLI flags, budget floor,
+                          #   and whether a fork's run claims
   github-host.js          # the host of the server URL and its flavor (github_com /
                           #   ghe_com / ghes), for `gh` and the artifact steps
+  claim-proof.js          # a fork's claim: the masked proof, and the artifact its hash names
   read-job.js             # `ironbee verify --json` output -> verdict / job_id / job_url /
-                          #   failure_code / platform_publishes
+                          #   failure_code / platform_publishes / claim_refusal
   build-report.js         # report markdown, from artifacts (local) or a job body (platform)
   build-fix-prompt.js     # fix-only prompt built from a failing verdict
   fix-paths.js            # the paths a fix touched: a tree snapshot before it, the diff

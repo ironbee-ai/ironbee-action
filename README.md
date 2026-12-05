@@ -252,9 +252,68 @@ The action requires these GitHub token permissions:
 | `pull-requests: write` | Yes | Post verification report comments on PRs, create fix PRs |
 | `issues: write` | Yes | Update PR comments, and add reactions on a comment-triggered run |
 
-A pull request from a **fork** receives no secrets, so neither verification mode
-can run there. The action detects it and says so rather than failing on an empty
-key.
+## Pull Requests From Forks
+
+GitHub gives a `pull_request` run from a **fork** no secrets and a read-only
+token, so it has no `ironbee_api_key`. The action verifies it anyway, by
+**claim**: the run proves to IronBee that it is a real, running workflow run of
+your repository, and IronBee creates the verification job itself, on your
+repository's own project. Nothing of yours is on the runner.
+
+A fork's run claims when all of these hold:
+
+- The event is `pull_request`.
+- The run has no `ironbee_api_key`. A fork's run gets an empty secret, so the
+  usual `${{ secrets.IRONBEE_API_KEY }}` is fine.
+- The run is on github.com.
+- The application starts on the runner (`app_start_command` with `app_port`, or
+  a localhost `app_url`), and IronBee reaches it through the tunnel.
+- `verification_mode` is `auto` or `platform`.
+
+Any other fork run is refused, and the error says what is missing.
+
+Two settings decide whether fork pull requests are verified, and the workflow
+needs nothing else:
+
+- **The project's switch.** "Verify pull requests from forks" in the project's
+  settings in the IronBee Console. It is off by default, and until it is on a
+  fork's run ends with a notice.
+- **GitHub's approval.** With "Require approval for all external contributors"
+  (repository settings, Actions, General), no fork run starts before a
+  maintainer approves it, so no claim is made either. GitHub's default covers
+  first-time contributors.
+
+What a claimed run does:
+
+- It makes a random secret, masks it, and uploads a small artifact named after
+  the secret's hash (`ironbee-claim-…`, kept for a day). The secret itself goes
+  to IronBee alone.
+- It runs the verification as usual. `verification_prompt` reaches the agent as
+  notes that came with the run.
+- The job is the repository's own project, bound to the pull request, with no
+  environment and no headers. `ironbee_project`, `ironbee_environment`,
+  `ironbee_bind_repository`, `app_headers`, `app_secret_headers` and fixing do
+  nothing here, and a warning names the ones the workflow set.
+- It posts no comment and runs no fix round. The report goes to the step
+  summary, and IronBee publishes the result on the pull request through its
+  GitHub App.
+- A `fail` verdict fails the job, as on any run.
+
+A refused claim ends with a notice and a green job, because a contributor's pull
+request should not go red over the maintainer's settings:
+
+| Refusal | What it means |
+|---------|---------------|
+| `not_enabled` | Fork verification is not turned on for this repository |
+| `limit_reached` | The pull request had as many fork verifications as it gets in a day (10 in 24 hours) |
+| `unavailable` | IronBee could not take on the verification now |
+| `stale_run` | The run is not for the pull request's latest commit, or the pull request is no longer open |
+
+A run IronBee could not confirm as a real run of the repository fails the job.
+
+To verify a fork's pull request again, re-run its workflow run: a new attempt
+makes a new claim. GitHub Enterprise Server and GHE.com do not offer the claim,
+so a fork's run there is refused.
 
 ## GitHub Enterprise
 

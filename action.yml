@@ -645,6 +645,29 @@ runs:
         echo "ironbee-path=$(which ironbee)" >> "$GITHUB_OUTPUT"
       id: install-cli
 
+    # ── A fork's proof ─────────────────────────────────────────────────
+    #
+    # A pull request from a fork runs with no secret, so the platform verifies
+    # it by claim, and the run proves itself with an artifact only code inside
+    # it can upload, named after a secret that goes to the platform alone. Made
+    # before the application starts, so the artifact is listed long before the
+    # claim. A `run:` step here has no runtime token, so the upload is a `uses:`.
+    - name: Make the run's proof
+      id: claim-proof
+      if: steps.plan.outputs.claim == 'true'
+      shell: bash
+      run: node "${{ github.action_path }}/scripts/claim-proof.js"
+
+    - name: Upload the run's proof
+      id: claim-upload
+      if: steps.plan.outputs.claim == 'true' && steps.github-host.outputs.flavor != 'ghes'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.claim-proof.outputs.artifact_name }}
+        path: ${{ steps.claim-proof.outputs.artifact_path }}
+        retention-days: 1
+        if-no-files-found: error
+
     - name: Configure IronBee
       if: steps.plan.outputs.mode == 'local'
       shell: bash
@@ -1019,6 +1042,8 @@ runs:
         USER_PROMPT: ${{ steps.command.outputs.prompt || inputs.verification_prompt }}
         CLI_ARGS: ${{ steps.plan.outputs.cli_args }}
         INPUT_APP_SECRET_HEADERS: ${{ inputs.app_secret_headers }}
+        CLAIM: ${{ steps.plan.outputs.claim }}
+        CLAIM_PROOF_PATH: ${{ steps.claim-proof.outputs.proof_path }}
       run: |
         mkdir -p .ironbee/artifacts
 
@@ -1043,12 +1068,21 @@ runs:
 
         # Emitted straight into this step rather than carried on a step output:
         # a step output is a file on the runner that outlives the step, and this
-        # one carries the caller's secret.
-        while IFS= read -r line; do
-          if [ -n "$line" ]; then
-            ARGS+=("$line")
-          fi
-        done < <(node "${{ github.action_path }}/scripts/resolve-plan.js" --secret-header-args)
+        # one carries the caller's secret. A fork's claim sends no header.
+        if [ "$CLAIM" != "true" ]; then
+          while IFS= read -r line; do
+            if [ -n "$line" ]; then
+              ARGS+=("$line")
+            fi
+          done < <(node "${{ github.action_path }}/scripts/resolve-plan.js" --secret-header-args)
+        fi
+
+        # A fork's claim: the proof reaches the CLI through its environment,
+        # never its arguments, which the process list shows.
+        if [ "$CLAIM" = "true" ]; then
+          IRONBEE_CLAIM_PROOF="$(cat "$CLAIM_PROOF_PATH")"
+          export IRONBEE_CLAIM_PROOF
+        fi
 
         # Through a file, never a shell word: the prompt is caller text and a
         # command line is the one place it could become a command.
@@ -1077,11 +1111,15 @@ runs:
         echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
         echo "Verification command exited $EXIT_CODE"
 
+    # On a fork's claim, a refusal over the maintainer's settings or the
+    # platform's state is read here as a notice and passes the gate.
     - name: Read the verification job
       id: job
       if: always() && steps.plan.outputs.mode == 'platform'
       shell: bash
       working-directory: ${{ inputs.working_directory }}
+      env:
+        CLAIM: ${{ steps.plan.outputs.claim }}
       run: |
         node "${{ github.action_path }}/scripts/read-job.js" \
           .ironbee/artifacts/job.json "${{ steps.plan.outputs.console_url }}"
@@ -1516,6 +1554,7 @@ runs:
             --earlier-job-url "${{ steps.job-reverified.outputs.job_url && steps.job.outputs.job_url || '' }}" \
             --failure-code "${{ steps.job.outputs.failure_code }}" \
             --failure-message "$FAILURE_MESSAGE" \
+            --claim-refusal "${{ steps.job.outputs.claim_refusal }}" \
             ${{ steps.plan.outputs.fix_refused == 'true' && '--fix-off' || '' }} \
             > "$BODY_FILE"
         else
@@ -1532,10 +1571,13 @@ runs:
         echo "body_file=$BODY_FILE" >> "$GITHUB_OUTPUT"
         cat "$BODY_FILE" >> "$GITHUB_STEP_SUMMARY"
 
+    # A fork's claimed run posts nothing: its token cannot, and the platform
+    # publishes the job on the pull request through the GitHub App.
     - name: Post the report on the pull request
       if: >-
         always() && steps.report.outputs.body_file != '' &&
-        (github.event_name == 'pull_request' || github.event_name == 'issue_comment')
+        (github.event_name == 'pull_request' || github.event_name == 'issue_comment') &&
+        steps.plan.outputs.claim != 'true'
       shell: bash
       env:
         GH_HOST: ${{ steps.github-host.outputs.host }}
@@ -1821,5 +1863,6 @@ runs:
         PLATFORM_CODE: ${{ steps.platform-reverify.outputs.exit_code || steps.platform-verify.outputs.exit_code }}
         PLATFORM_VERDICT: ${{ steps.job-reverified.outputs.verdict || steps.job.outputs.verdict }}
         LOCAL_VERDICT: ${{ steps.verdict.outputs.status }}
+        CLAIM_REFUSAL: ${{ steps.job.outputs.claim_refusal }}
       run: |
         node "${{ github.action_path }}/scripts/gate.js"

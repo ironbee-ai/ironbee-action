@@ -12,6 +12,7 @@
 // Platform: node build-report.js --job <path> --version <v> [--console <url>]
 //   [--job-url <url>] [--earlier-job-url <url>]
 //                                [--failure-code <c>] [--failure-message <m>]
+//                                [--claim-refusal <code>]
 // Either shape takes --fix-off: a comment asked for a fix this workflow does not apply.
 //
 // Outputs markdown to stdout. Two answers besides the report:
@@ -21,6 +22,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { claimRefusalWords } = require('./read-job');
 
 // Shared by both report shapes, so a reader sees one product.
 const HEADER = '## <img src="https://ironbee.ai/favicon.png" width="24" height="24"> IronBee Verification Report';
@@ -53,6 +55,7 @@ function main() {
       earlierJobUrl: flag(argv, '--earlier-job-url'),
       failureCode: flag(argv, '--failure-code'),
       failureMessage: flag(argv, '--failure-message'),
+      claimRefusal: flag(argv, '--claim-refusal'),
       fixOff,
     }));
     return;
@@ -157,6 +160,18 @@ function buildPlatformReport(job, options) {
 
   lines.push(HEADER);
   lines.push('');
+
+  // A fork's claim refused, or its job ended for the account's own reasons: no
+  // verdict to badge and nothing that went wrong, so a neutral note in the
+  // refusal's own fixed words and nothing else.
+  const refusal = result === null ? claimRefusalWords(opts.claimRefusal) : '';
+  if (refusal !== '') {
+    lines.push(`> ℹ️ **Not verified.** ${refusal}`);
+    lines.push('');
+    lines.push('---');
+    lines.push('*[IronBee](https://github.com/ironbee-ai/ironbee-action) on the IronBee platform*');
+    return lines.join('\n');
+  }
 
   const link = opts.jobUrl || (host && job && job.attempt ? `https://${host}/sessions/${job.attempt}` : '');
   if (link) {

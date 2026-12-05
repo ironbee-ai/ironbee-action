@@ -32,8 +32,14 @@ function isPassingVerdict(verdict) {
  * @returns {{ ok: boolean, message: string|null }} `message` is the reason to
  *   print when the gate refuses, and is null when it does not.
  */
-function gateDecision({ mode, platformExitCode, platformVerdict, localVerdict }) {
+function gateDecision({ mode, platformExitCode, platformVerdict, localVerdict, claimRefusal }) {
   if (mode === 'platform') {
+    // A fork's claim refused over the maintainer's settings or the platform's
+    // state, said in a notice already: a contributor's pull request does not
+    // go red over either. Set only for those refusals, never for a verdict.
+    if (String(claimRefusal == null ? '' : claimRefusal).trim() !== '') {
+      return { ok: true, message: null };
+    }
     const code = String(platformExitCode == null ? '' : platformExitCode).trim();
     // Absent, rather than zero: the step that records it never ran.
     if (code === '') {
@@ -70,6 +76,7 @@ function main() {
     platformExitCode: process.env.PLATFORM_CODE,
     platformVerdict: process.env.PLATFORM_VERDICT,
     localVerdict: process.env.LOCAL_VERDICT,
+    claimRefusal: process.env.CLAIM_REFUSAL,
   });
 
   if (decision.ok) {

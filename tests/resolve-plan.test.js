@@ -821,6 +821,194 @@ test('plan: an empty fork answer on a push is not a refusal', () => {
   assert.equal(resolvePlan(input({ eventName: 'push', isFork: '' })).ok, true);
 });
 
+// ─── A pull request from a fork, verified by claim ───────────────────────────
+//
+// The run holds no secret, so it proves itself to the platform, which creates
+// the job on the repository's own account. Only a `pull_request` run with no
+// key, on github.com, with the application started on this runner, and a mode
+// that lets the platform run.
+
+/** A fork's `pull_request` run that claims: no key, a tunnel, github.com. */
+function forkRun(overrides) {
+  return input({
+    isFork: 'true',
+    ironbeeApiKey: '',
+    serverUrl: 'https://github.com',
+    appUrl: '',
+    appStartCommand: 'npm start',
+    appPort: '3000',
+    ...overrides,
+  });
+}
+
+test('claim: a fork\'s pull_request run with no key, on github.com, with a tunnel target claims', () => {
+  for (const verificationMode of ['auto', 'platform', '', ' PLATFORM ']) {
+    const plan = resolvePlan(forkRun({ verificationMode }));
+    assert.equal(plan.ok, true, `${verificationMode}: ${plan.errors.join(' ')}`);
+    assert.equal(plan.claim, true, verificationMode);
+    assert.equal(plan.mode, 'platform', verificationMode);
+    assert.equal(plan.needsApp, true, verificationMode);
+    assert.match(plan.modeReason, /fork/);
+  }
+  // A localhost URL is a tunnel too, and a missing server URL is github.com.
+  assert.equal(resolvePlan(forkRun({ appStartCommand: '', appUrl: 'http://localhost:4000' })).claim, true);
+  assert.equal(resolvePlan(forkRun({ serverUrl: '' })).claim, true);
+});
+
+// Neither the missing key nor the fork is an error on a claim, and the
+// repository's visibility and an Anthropic credential do not move it local.
+test('claim: skips the missing-key error and the fork error, whatever the visibility', () => {
+  for (const repositoryPrivate of ['true', 'false', '']) {
+    const plan = resolvePlan(forkRun({ repositoryPrivate, anthropicApiKey: 'sk-ant' }));
+    assert.deepEqual(plan.errors, [], repositoryPrivate);
+    assert.equal(plan.mode, 'platform', repositoryPrivate);
+  }
+});
+
+test('claim: the CLI gets the port, the wait, the timeout, the pull request and --json, nothing else', () => {
+  const plan = resolvePlan(forkRun({
+    appWaitSeconds: '90',
+    jobTimeoutMinutes: '20',
+    project: 'shop',
+    environment: 'staging',
+    bindRepository: 'false',
+    sha: 'b'.repeat(40),
+  }));
+  assert.deepEqual(plan.cliArgs, ['--port', '3000', '--app-wait', '90', '--timeout', '1200', '--pr', '42', '--json']);
+
+  assert.deepEqual(resolvePlan(forkRun()).cliArgs, ['--port', '3000', '--pr', '42', '--json']);
+});
+
+test('claim: no fix round, whatever the setting and the credential', () => {
+  const plan = resolvePlan(forkRun({ fix: 'true', anthropicApiKey: 'sk-ant' }));
+  assert.equal(plan.canFix, false);
+  assert.equal(plan.fixRefused, false);
+  // Not the gate-only warning: the cause is the fork, not a missing credential.
+  assert.doesNotMatch(plan.warnings.join(' '), /no Anthropic credential/);
+});
+
+// The platform fixes the job: a workflow that set any of these is told they do
+// nothing here, by name, and headers are not refused as they are on a tunnel.
+test('claim: one warning names each ignored input the workflow set', () => {
+  const plan = resolvePlan(forkRun({
+    project: 'shop',
+    environment: 'staging',
+    bindRepository: 'off',
+    headers: 'X-E2E: 1',
+    secretHeaders: 'X-Bypass: s3cret',
+    fix: 'true',
+    anthropicApiKey: 'sk-ant',
+  }));
+  assert.equal(plan.ok, true, plan.errors.join(' '));
+  const claimWarnings = plan.warnings.filter((warning) => /do nothing here/.test(warning));
+  assert.equal(claimWarnings.length, 1);
+  assert.match(claimWarnings[0], /: ironbee_project, ironbee_environment, ironbee_bind_repository, app_headers, app_secret_headers, verification_apply_fix$/);
+  assert.equal(plan.cliArgs.some((arg) => /X-E2E|X-Bypass/.test(arg)), false);
+});
+
+// Left at their defaults they describe nothing that is being ignored. Fixing
+// is on by default and fixes nothing without a credential, so it is named only
+// where it would have fixed.
+test('claim: inputs at their defaults are not named', () => {
+  const plan = resolvePlan(forkRun({ bindRepository: 'true', fix: 'true' }));
+  assert.equal(plan.warnings.some((warning) => /do nothing here/.test(warning)), false);
+  assert.equal(resolvePlan(forkRun({ bindRepository: 'yes', fix: 'false', anthropicApiKey: 'sk-ant' }))
+    .warnings.some((warning) => /do nothing here/.test(warning)), false);
+});
+
+test('claim: the plan says claim on a claim alone', () => {
+  assert.equal(resolvePlan(input()).claim, false);
+  assert.equal(resolvePlan(input({ appUrl: '', appStartCommand: 'npm start' })).claim, false);
+  assert.equal(resolvePlan(input({ eventName: 'push', ironbeeApiKey: '' })).claim, false);
+});
+
+// Each condition alone keeps today's refusal, and the refusal names what would
+// make the run claim.
+test('claim: each missing condition keeps the fork refusal, naming what would make it work', () => {
+  const cases = [
+    [{ eventName: 'pull_request_target' }, /the pull_request event \(this run is pull_request_target\)/],
+    [{ eventName: 'push' }, /the pull_request event \(this run is push\)/],
+    [{ ironbeeApiKey: 'ib-key' }, /no ironbee_api_key in the run/],
+    [{ serverUrl: 'https://github.acme.com' }, /a run on github\.com \(this one is on github\.acme\.com\)/],
+    [{ serverUrl: 'https://acme.ghe.com' }, /a run on github\.com \(this one is on acme\.ghe\.com\)/],
+    [{ appStartCommand: '', appUrl: 'https://preview.example.com' }, /the application started on this runner/],
+    [{ appStartCommand: '', appUrl: '' }, /the application started on this runner/],
+    [{ verificationMode: 'local', anthropicApiKey: 'sk-ant' }, /verification_mode auto or platform \(it is local\)/],
+  ];
+  for (const [overrides, need] of cases) {
+    const plan = resolvePlan(forkRun(overrides));
+    const text = plan.errors.join(' ');
+    assert.equal(plan.claim, false, JSON.stringify(overrides));
+    assert.equal(plan.ok, false, JSON.stringify(overrides));
+    assert.match(text, /this is a pull request from a fork, which is verified only by a claim/, JSON.stringify(overrides));
+    assert.match(text, need, JSON.stringify(overrides));
+  }
+});
+
+test('claim: the refusal names every condition the run misses at once', () => {
+  const plan = resolvePlan(forkRun({ ironbeeApiKey: 'ib-key', serverUrl: 'https://github.acme.com' }));
+  assert.match(plan.errors.join(' '), /needs no ironbee_api_key in the run, a run on github\.com \(this one is on github\.acme\.com\)$/);
+});
+
+// A comment run holds the repository's secrets: never a claim, and the refusal
+// says what does verify a fork's pull request.
+test('claim: a comment run on a fork pull request is still refused, never claimed', () => {
+  const plan = resolvePlan(comment({ isFork: 'true', ironbeeApiKey: '', appUrl: '', appStartCommand: 'npm start' }));
+  assert.equal(plan.ok, false);
+  assert.equal(plan.claim, false);
+  assert.match(plan.errors.join(' '), /holds this repository's secrets/);
+  assert.match(plan.errors.join(' '), /re-run that run instead/);
+});
+
+// The claim is for a fork's run alone: a run of the repository's own branch
+// with no key is a workflow that forgot its key.
+test('claim: a same-repository pull_request run with no key keeps the key error and never claims', () => {
+  const plan = resolvePlan(forkRun({ isFork: 'false' }));
+  assert.equal(plan.claim, false);
+  assert.equal(plan.ok, false);
+  assert.match(plan.errors.join(' '), /ironbee_api_key is required/);
+  assert.doesNotMatch(plan.errors.join(' '), /fork/);
+});
+
+// The pull request's own run is pointed to only where it could claim: on
+// github.com, with the application started on the runner.
+test('claim: a fork comment run points to the pull request\'s own run only when that run could claim', () => {
+  const hint = /re-run that run instead/;
+  const onRunner = { isFork: 'true', appUrl: '', appStartCommand: 'npm start', appPort: '3000' };
+
+  assert.match(resolvePlan(comment({ ...onRunner, serverUrl: 'https://github.com' })).errors.join(' '), hint);
+
+  for (const overrides of [
+    { serverUrl: 'https://github.acme.com' },
+    { serverUrl: 'https://acme.ghe.com' },
+    { appStartCommand: '', appUrl: 'https://preview.example.com' },
+    { verificationMode: 'local' },
+  ]) {
+    const text = resolvePlan(comment({ ...onRunner, ...overrides })).errors.join(' ');
+    assert.match(text, /holds this repository's secrets/, JSON.stringify(overrides));
+    assert.doesNotMatch(text, hint, JSON.stringify(overrides));
+  }
+});
+
+test('claim: the plan output carries it as true or false', () => {
+  const { spawnSync } = require('node:child_process');
+  const fsx = require('node:fs');
+  const pathx = require('node:path');
+  const dir = fsx.mkdtempSync(pathx.join(require('node:os').tmpdir(), 'plan-'));
+  const output = pathx.join(dir, 'output');
+  const run = (env) => {
+    fsx.writeFileSync(output, '');
+    const result = spawnSync('node', [pathx.join(__dirname, '..', 'scripts', 'resolve-plan.js')], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, EVENT_NAME: 'pull_request', PR_NUMBER: '7', INPUT_APP_START_COMMAND: 'npm start', INPUT_APP_PORT: '3000', SERVER_URL: 'https://github.com', ...env },
+    });
+    assert.equal(result.status, 0, result.stdout);
+    return fsx.readFileSync(output, 'utf8');
+  };
+  assert.match(run({ IS_FORK: 'true' }), /^claim=true$/m);
+  assert.match(run({ IS_FORK: 'false', INPUT_IRONBEE_API_KEY: 'ib-key' }), /^claim=false$/m);
+});
+
 // ─── The budget floor ────────────────────────────────────────────────────────
 
 test('floor: the default job timeout produces a floor above the queue wait', () => {

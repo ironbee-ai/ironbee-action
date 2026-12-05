@@ -537,6 +537,68 @@ function parseHeaders(raw) {
     .filter((line) => line.length > 0 && !line.startsWith('#') && line.includes(':'));
 }
 
+// ─── A pull request from a fork ──────────────────────────────────────────────
+
+/**
+ * What a fork pull request's run still lacks to be verified by claim: the run
+ * proves itself to the platform, which creates the job on the repository's own
+ * account. Empty means it claims. Each entry is said to the workflow's author
+ * as what would make it work.
+ */
+function forkClaimNeeds({ eventName, ironbeeApiKey, serverUrl, target, verificationMode }) {
+  const needs = [];
+  if (eventName !== 'pull_request') {
+    needs.push(`the pull_request event (this run is ${eventName || 'another event'})`);
+  }
+  // A run that holds a key holds a secret the fork's code can read, so it is
+  // not one the claim was made for.
+  if (present(ironbeeApiKey)) {
+    needs.push('no ironbee_api_key in the run');
+  }
+  const { host, flavor } = githubHost(serverUrl);
+  if (flavor !== 'github_com') {
+    needs.push(`a run on github.com (this one is on ${host})`);
+  }
+  if (target === null || target.kind !== 'tunnel') {
+    needs.push('the application started on this runner (app_start_command with app_port, or a localhost app_url)');
+  }
+  const requested = String(verificationMode || MODE_AUTO).trim().toLowerCase();
+  if (requested !== MODE_AUTO && requested !== MODE_PLATFORM) {
+    needs.push(`verification_mode auto or platform (it is ${requested})`);
+  }
+  return needs;
+}
+
+/**
+ * The inputs a claimed job takes nothing from, named when the workflow set
+ * them. The platform fixes the job: the repository's own project, no
+ * environment, no headers, bound to the pull request, and no fix round.
+ */
+function claimIgnoredInputs(input, flags, hasAnthropicCredential) {
+  const named = [];
+  if (present(input.project)) {
+    named.push('ironbee_project');
+  }
+  if (present(input.environment)) {
+    named.push('ironbee_environment');
+  }
+  if (flags.bindRepository === false) {
+    named.push('ironbee_bind_repository');
+  }
+  if (present(input.headers)) {
+    named.push('app_headers');
+  }
+  if (present(input.secretHeaders)) {
+    named.push('app_secret_headers');
+  }
+  // On by default, and without a credential it fixes nothing anyway: named
+  // only where it would have fixed.
+  if (flags.fix && hasAnthropicCredential) {
+    named.push('verification_apply_fix');
+  }
+  return named;
+}
+
 // ─── The plan ────────────────────────────────────────────────────────────────
 
 /**
@@ -567,6 +629,7 @@ function skippedPlan(skipReason) {
     modeReason: '',
     target: null,
     needsApp: false,
+    claim: false,
     canFix: false,
     fixRefused: false,
     verbose: false,
@@ -614,7 +677,28 @@ function resolvePlan(input) {
   const hasAnthropicCredential = present(input.anthropicApiKey) || present(input.claudeCodeOauthToken);
   const repositoryPrivate = truthy(input.repositoryPrivate);
 
-  if (!present(input.ironbeeApiKey)) {
+  // Read before the credential checks: whether a fork claims depends on it.
+  const { target, errors: targetErrors, warnings: targetWarnings } = resolveTarget({
+    appUrl: input.appUrl,
+    appStartCommand: input.appStartCommand,
+    appPort: input.appPort,
+  });
+
+  // A fork's run holds no secret, so the platform verifies it by claim: the
+  // run proves itself, and the job is created on the repository's own account.
+  const isFork = truthy(input.isFork);
+  const forkNeeds = isFork
+    ? forkClaimNeeds({
+      eventName: input.eventName,
+      ironbeeApiKey: input.ironbeeApiKey,
+      serverUrl: input.serverUrl,
+      target,
+      verificationMode: input.verificationMode,
+    })
+    : [];
+  const claim = isFork && forkNeeds.length === 0;
+
+  if (!present(input.ironbeeApiKey) && !claim) {
     errors.push('ironbee_api_key is required');
   }
 
@@ -627,54 +711,77 @@ function resolvePlan(input) {
       + 'this repository\'s secrets — refusing rather than building code of unknown origin');
   }
 
-  // A fork PR carries no secrets at all, so neither engine has a credential to
-  // run with. Said as its own cause, because the alternative is an empty API
-  // key surfacing as "ironbee_api_key is required" on a workflow that sets it.
-  if (truthy(input.isFork)) {
+  // A fork that cannot claim is refused by its own cause, with what would make
+  // it work, rather than as an empty key on a workflow that sets one.
+  if (isFork && !claim) {
     // Two different reasons, and stating the wrong one would be worse than
-    // saying nothing. A `pull_request` run on a fork receives no secrets, so it
-    // cannot work. A comment run DOES receive them — it is the base
+    // saying nothing. A `pull_request` run on a fork holds no secret, so only a
+    // claim can verify it. A comment run DOES hold them — it is the base
     // repository's own event — which is precisely why the fork's code must not
     // be built and started here.
-    errors.push(input.eventName === 'issue_comment'
-      ? 'this pull request comes from a fork, and a comment run holds this repository\'s secrets — '
+    if (input.eventName === 'issue_comment') {
+      // The pull request's own run differs from this one in its event and its
+      // key alone, so it is pointed to only when it could claim.
+      const ownRunClaims = forkClaimNeeds({
+        eventName: 'pull_request',
+        ironbeeApiKey: '',
+        serverUrl: input.serverUrl,
+        target,
+        verificationMode: input.verificationMode,
+      }).length === 0;
+      errors.push('this pull request comes from a fork, and a comment run holds this repository\'s secrets — '
         + 'building and starting a fork\'s code here would hand them to whoever opened it'
-      : 'this is a pull request from a fork, which receives no secrets — '
-        + 'neither verification mode can run');
+        + (ownRunClaims
+          ? '; the pull request\'s own pull_request run verifies it without secrets, so re-run that run instead'
+          : ''));
+    } else {
+      errors.push('this is a pull request from a fork, which is verified only by a claim from a run that holds no secret; '
+        + `that needs ${forkNeeds.join(', ')}`);
+    }
   }
 
   // Off github.com the repository counts as private, so a scheduled run's
   // visibility read that failed there cannot make it public.
-  const { mode, reason, error: modeError } = resolveMode({
+  const resolved = resolveMode({
     verificationMode: input.verificationMode,
     hasAnthropicCredential,
     repositoryPrivate,
     host: githubHost(input.serverUrl).host,
   });
-  if (modeError) {
-    errors.push(modeError);
+  if (resolved.error) {
+    errors.push(resolved.error);
   }
+  // A claim runs on the platform, the one engine a run without secrets has.
+  const mode = claim ? MODE_PLATFORM : resolved.mode;
+  const reason = claim
+    ? 'a pull request from a fork, whose run holds no secret: the platform verifies it by claim, '
+      + 'on the repository\'s own project, when that project verifies pull requests from forks'
+    : resolved.reason;
 
   if (mode === MODE_LOCAL && !hasAnthropicCredential) {
     errors.push('local verification needs anthropic_api_key or claude_code_oauth_token');
   }
 
-  const { target, errors: targetErrors, warnings: targetWarnings } = resolveTarget({
-    appUrl: input.appUrl,
-    appStartCommand: input.appStartCommand,
-    appPort: input.appPort,
-  });
   errors.push(...targetErrors);
   warnings.push(...targetWarnings);
 
   if (mode !== null) {
     warnings.push(...unusedInputWarnings(mode, input));
   }
+  if (claim) {
+    const ignored = claimIgnoredInputs(input, flags, hasAnthropicCredential);
+    if (ignored.length > 0) {
+      warnings.push(
+        'a pull request from a fork is verified on the repository\'s own project, bound to the pull request, '
+        + `with no environment, no headers and no fix round — these inputs do nothing here: ${ignored.join(', ')}`,
+      );
+    }
+  }
 
   // A tunnel target's traffic reaches the application over a pipe from this
   // runner; nothing in that path could apply a header, so accepting one would
-  // store a value that is never sent.
-  if (mode === MODE_PLATFORM && target !== null && target.kind === 'tunnel'
+  // store a value that is never sent. A claim sends none, and its warning says so.
+  if (mode === MODE_PLATFORM && target !== null && target.kind === 'tunnel' && !claim
       && (present(input.headers) || present(input.secretHeaders))) {
     errors.push('headers apply to a deployed URL only; a tunnel target passes no layer that could add them');
   }
@@ -694,9 +801,10 @@ function resolvePlan(input) {
   }
   // Gate-only is a legitimate configuration, not a failure: the verification
   // still runs and still decides the merge. Saying so is what stops it reading
-  // as a broken setup.
-  const canFix = fix && hasAnthropicCredential;
-  if (mode === MODE_PLATFORM && fix && !hasAnthropicCredential) {
+  // as a broken setup. A claimed run never fixes: its token cannot push, and
+  // the claim's own warning names the setting.
+  const canFix = fix && hasAnthropicCredential && !claim;
+  if (mode === MODE_PLATFORM && fix && !hasAnthropicCredential && !claim) {
     warnings.push(
       'fix is enabled but no Anthropic credential is set — the run will verify and report, and fix nothing',
     );
@@ -712,7 +820,21 @@ function resolvePlan(input) {
   const needsApp = mode === MODE_PLATFORM && target !== null && target.kind === 'tunnel';
 
   const cliArgs = [];
-  if (mode === MODE_PLATFORM && target !== null) {
+  if (claim) {
+    // The platform fixes the job's project, environment, headers and binding,
+    // and the CLI refuses those flags in claim mode.
+    cliArgs.push('--port', String(target.port));
+    if (positiveInt(input.appWaitSeconds) !== null) {
+      cliArgs.push('--app-wait', String(positiveInt(input.appWaitSeconds)));
+    }
+    if (positiveInt(input.jobTimeoutMinutes) !== null) {
+      cliArgs.push('--timeout', String(positiveInt(input.jobTimeoutMinutes) * 60));
+    }
+    if (present(input.prNumber)) {
+      cliArgs.push('--pr', String(input.prNumber).trim());
+    }
+    cliArgs.push('--json');
+  } else if (mode === MODE_PLATFORM && target !== null) {
     if (target.kind === 'url') {
       cliArgs.push('--url', target.url);
     } else {
@@ -754,6 +876,7 @@ function resolvePlan(input) {
     modeReason: reason,
     target,
     cliArgs,
+    claim,
     canFix,
     fixRefused,
     needsApp,
@@ -852,6 +975,7 @@ function writeOutputs(plan) {
     ['target_kind', plan.target ? plan.target.kind : ''],
     ['target_port', plan.target && plan.target.kind === 'tunnel' ? String(plan.target.port) : ''],
     ['needs_app', plan.needsApp ? 'true' : 'false'],
+    ['claim', plan.claim ? 'true' : 'false'],
     ['can_fix', plan.canFix ? 'true' : 'false'],
     ['fix_refused', plan.fixRefused ? 'true' : 'false'],
     ['verbose', plan.verbose ? 'true' : 'false'],
@@ -963,6 +1087,7 @@ module.exports = {
   resolvePushBase,
   isNonRoutableHost,
   timeoutFloorMinutes,
+  forkClaimNeeds,
 };
 
 if (require.main === module) {

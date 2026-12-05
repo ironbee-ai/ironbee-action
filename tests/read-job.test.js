@@ -8,6 +8,7 @@ const path = require('node:path');
 
 const {
   summarize, verdictOf, consoleUrl, parseOutput, platformPublishes, writeOutputs,
+  claimRefusalOf, claimRefusalWords, CLAIM_REFUSALS,
 } = require('../scripts/read-job.js');
 
 const HOST = 'console.ironbee.dev';
@@ -243,4 +244,170 @@ test('outputs: the failure message is written, flattened to one line', () => {
 
 test('outputs: a job writes an empty failure message', () => {
   assert.match(writtenOutputs(summarize(JSON.stringify(job()), HOST)), /^failure_message=$/m);
+});
+
+// ─── A fork's refused claim ──────────────────────────────────────────────────
+//
+// The CLI reports a refused claim as its failure envelope, the API's code in
+// `error.code`. Four refusals are the maintainer's settings or the platform's
+// state and end green with a notice; any other code stays an error.
+
+const REFUSED = ['NOT_ENABLED', 'LIMIT_REACHED', 'UNAVAILABLE', 'STALE_RUN'];
+
+/** The CLI's `--json` failure envelope for a refused claim. */
+function refusal(code, status) {
+  return JSON.stringify({ error: { status, code, message: 'a fixed message' } });
+}
+
+test('claim refusal: the four codes map to themselves in lower case, in claim mode', () => {
+  for (const code of REFUSED) {
+    const summary = summarize(refusal(code, 403), HOST, { claim: true });
+    assert.equal(summary.claimRefusal, code.toLowerCase(), code);
+    assert.equal(summary.verdict, 'unknown', code);
+    assert.equal(summary.job, null, code);
+  }
+});
+
+test('claim refusal: any other code is none, RUN_NOT_VERIFIED and BAD_REQUEST included', () => {
+  for (const code of ['RUN_NOT_VERIFIED', 'BAD_REQUEST', 'ROUTE_NOT_FOUND', 'UNAUTHORIZED', '', undefined]) {
+    assert.equal(summarize(refusal(code, 403), HOST, { claim: true }).claimRefusal, '', String(code));
+  }
+  assert.equal(summarize(JSON.stringify({ error: { message: 'no network' } }), HOST, { claim: true }).claimRefusal, '');
+});
+
+// The same code from a run made with a key is that run's own failure.
+test('claim refusal: nothing maps outside claim mode', () => {
+  for (const code of REFUSED) {
+    assert.equal(summarize(refusal(code, 403), HOST).claimRefusal, '', code);
+    assert.equal(summarize(refusal(code, 403), HOST, { claim: false }).claimRefusal, '', code);
+  }
+});
+
+test('claim refusal: a job, empty output and unparseable output are none', () => {
+  const finished = JSON.stringify(job({ result: { status: 'fail' } }));
+  assert.equal(summarize(finished, HOST, { claim: true }).claimRefusal, '');
+  assert.equal(summarize(finished, HOST, { claim: true }).verdict, 'fail');
+  assert.equal(summarize('', HOST, { claim: true }).claimRefusal, '');
+  assert.equal(summarize('<html>', HOST, { claim: true }).claimRefusal, '');
+});
+
+// The one reader of the CLI's shape: the code, whatever its case, and nothing
+// else in the envelope.
+test('claim refusal: read from the code alone', () => {
+  assert.equal(claimRefusalOf({ code: 'NOT_ENABLED' }), 'not_enabled');
+  assert.equal(claimRefusalOf({ code: ' stale_run ' }), 'stale_run');
+  assert.equal(claimRefusalOf({ status: 429, message: 'LIMIT_REACHED' }), '');
+  assert.equal(claimRefusalOf({ code: 'TO_STRING' }), '');
+  assert.equal(claimRefusalOf({ code: 'constructor' }), '');
+  assert.equal(claimRefusalOf(null), '');
+  assert.equal(claimRefusalOf({ code: 42 }), '');
+});
+
+// A fork run's log is public: the words are fixed, one per refusal, and say
+// nothing the code itself does not.
+test('claim refusal: each has its own fixed words, and nothing else has any', () => {
+  assert.deepEqual(Object.keys(CLAIM_REFUSALS).sort(), [...REFUSED].sort());
+  const words = REFUSED.map((code) => claimRefusalWords(code.toLowerCase()));
+  for (const text of words) {
+    assert.ok(text.length > 0);
+    assert.doesNotMatch(text, /credit|plan|concurren|archiv|account/i);
+  }
+  assert.equal(new Set(words).size, REFUSED.length);
+  assert.equal(claimRefusalWords('run_not_verified'), '');
+  assert.equal(claimRefusalWords(''), '');
+});
+
+test('outputs: claim_refusal is written, empty when there is none', () => {
+  assert.match(writtenOutputs(summarize(refusal('STALE_RUN', 409), HOST, { claim: true })), /^claim_refusal=stale_run$/m);
+  assert.match(writtenOutputs(summarize(refusal('RUN_NOT_VERIFIED', 403), HOST, { claim: true })), /^claim_refusal=$/m);
+  assert.match(writtenOutputs(summarize(JSON.stringify(job()), HOST)), /^claim_refusal=$/m);
+});
+
+/** The step as it runs: the CLI's output in a file, CLAIM in the environment. */
+function runReader(raw, claim) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'read-job-'));
+  const file = path.join(dir, 'job.json');
+  fs.writeFileSync(file, raw);
+  const output = path.join(dir, 'output');
+  fs.writeFileSync(output, '');
+  const printed = require('node:child_process').execFileSync(
+    'node', [path.join(__dirname, '..', 'scripts', 'read-job.js'), file, HOST],
+    { encoding: 'utf8', env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, CLAIM: claim } },
+  );
+  return { printed, outputs: fs.readFileSync(output, 'utf8') };
+}
+
+test('step: a refused claim is a notice in plain words, not an error', () => {
+  for (const code of REFUSED) {
+    const { printed, outputs } = runReader(refusal(code, 403), 'true');
+    assert.match(printed, /^::notice::IronBee did not verify this pull request\. /m, code);
+    assert.ok(printed.includes(claimRefusalWords(code)), code);
+    assert.doesNotMatch(printed, /::error::/, code);
+    // The API's own message is not repeated: the action's words are the fixed ones.
+    assert.doesNotMatch(printed, /a fixed message/, code);
+    assert.match(outputs, new RegExp(`^claim_refusal=${code.toLowerCase()}$`, 'm'), code);
+  }
+});
+
+test('step: a claim the run could not prove stays an error', () => {
+  const { printed, outputs } = runReader(refusal('RUN_NOT_VERIFIED', 403), 'true');
+  assert.match(printed, /^::error::verification did not produce a job — RUN_NOT_VERIFIED: a fixed message$/m);
+  assert.doesNotMatch(printed, /::notice::/);
+  assert.match(outputs, /^claim_refusal=$/m);
+
+  const keyed = runReader(refusal('NOT_ENABLED', 403), 'false');
+  assert.match(keyed.printed, /^::error::/m);
+  assert.match(keyed.outputs, /^claim_refusal=$/m);
+});
+
+// ─── A claimed job that ended for the account's own reasons ──────────────────
+//
+// The job's token reads those reasons (credits, a custom model's key) as one
+// error of type `unavailable`, so a claimed job with no result and that error
+// is the `unavailable` refusal. Outside claim mode nothing changes.
+
+const { jobRefusalOf } = require('../scripts/read-job.js');
+
+function unavailableJob(type) {
+  return job({ status: 'failed', error: { type, message: null } });
+}
+
+test('job refusal: a claimed job with no result and an unavailable error is the unavailable refusal', () => {
+  for (const type of ['unavailable', 'UNAVAILABLE', ' Unavailable ']) {
+    const summary = summarize(JSON.stringify(unavailableJob(type)), HOST, { claim: true });
+    assert.equal(summary.claimRefusal, 'unavailable', type);
+    assert.equal(summary.verdict, 'unknown', type);
+    assert.equal(summary.jobId, 'job-1', type);
+  }
+});
+
+test('job refusal: any other error, a job with a result, or no claim is none', () => {
+  for (const type of ['deadline_exceeded', 'agent_error', 'credits_exhausted', '', undefined]) {
+    assert.equal(summarize(JSON.stringify(unavailableJob(type)), HOST, { claim: true }).claimRefusal, '', String(type));
+  }
+  const withResult = job({ result: { status: 'fail' }, error: { type: 'unavailable' } });
+  assert.equal(summarize(JSON.stringify(withResult), HOST, { claim: true }).claimRefusal, '');
+  assert.equal(summarize(JSON.stringify(job({ status: 'failed' })), HOST, { claim: true }).claimRefusal, '');
+  assert.equal(summarize(JSON.stringify(unavailableJob('unavailable')), HOST).claimRefusal, '');
+  assert.equal(summarize(JSON.stringify(unavailableJob('unavailable')), HOST, { claim: false }).claimRefusal, '');
+  assert.equal(jobRefusalOf(null), '');
+  assert.equal(jobRefusalOf(job({ error: { type: 42 } })), '');
+});
+
+test('step: a claimed job ended for the account\'s own reasons is the unavailable notice, and green', () => {
+  const { printed, outputs } = runReader(JSON.stringify(unavailableJob('unavailable')), 'true');
+  assert.match(printed, /^::notice::IronBee did not verify this pull request\. /m);
+  assert.ok(printed.includes(claimRefusalWords('unavailable')));
+  assert.doesNotMatch(printed, /::error::/);
+  // The gate passes on this output.
+  assert.match(outputs, /^claim_refusal=unavailable$/m);
+  assert.match(outputs, /^verdict=unknown$/m);
+});
+
+test('step: the same job outside claim mode is read as before', () => {
+  const { printed, outputs } = runReader(JSON.stringify(unavailableJob('unavailable')), 'false');
+  assert.doesNotMatch(printed, /::notice::/);
+  assert.match(outputs, /^claim_refusal=$/m);
+  assert.match(outputs, /^verdict=unknown$/m);
+  assert.match(outputs, /^job_id=job-1$/m);
 });

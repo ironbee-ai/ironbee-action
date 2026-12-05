@@ -818,7 +818,9 @@ test('action.yml: the plan step hands the script the server URL', () => {
 // ghes/action.yml alone, and this file's v4 uploads are skipped on the server.
 test('action.yml: each artifact upload is on v4, skipped on GitHub Enterprise Server', () => {
   const uploads = STEPS.filter((s) => /\n\s+uses: actions\/upload-artifact@/.test(s.header));
-  assert.deepEqual(uploads.map((s) => s.name), ['Upload verification evidence', 'Upload the application log']);
+  assert.deepEqual(uploads.map((s) => s.name), [
+    'Upload the run\'s proof', 'Upload verification evidence', 'Upload the application log',
+  ]);
   for (const s of uploads) {
     assert.match(s.header, /\n\s+uses: actions\/upload-artifact@v4\n/, s.name);
     assert.ok(s.header.match(/\n\s+if: (.*)\n/)[1].endsWith(" && steps.github-host.outputs.flavor != 'ghes'"), s.name);
@@ -1004,6 +1006,96 @@ test('fetch: a git without the filter takes the whole history', () => {
   const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
   assert.equal(git('rev-parse', '--is-shallow-repository'), 'false');
   assert.equal(git('merge-base', 'HEAD', 'origin/main'), forkPoint);
+});
+
+// ─── A fork's claim ──────────────────────────────────────────────────────────
+
+// Made and uploaded after the plan and the CLI install and before the
+// application starts, so the artifact is listed long before the claim.
+test('action.yml: the proof is made and uploaded after the CLI install, before the application starts', () => {
+  const names = STEPS.map((s) => s.name);
+  const made = names.indexOf('Make the run\'s proof');
+  const uploaded = names.indexOf('Upload the run\'s proof');
+  assert.notEqual(made, -1);
+  assert.equal(uploaded, made + 1);
+  assert.ok(names.indexOf('Resolve the verification plan') < made);
+  assert.ok(names.indexOf('Install IronBee CLI') < made);
+  assert.ok(uploaded < names.indexOf('Start the application'));
+  assert.ok(uploaded < names.indexOf('Run platform verification'));
+
+  assert.match(STEPS[made].header, /\n\s+id: claim-proof\n\s+if: steps\.plan\.outputs\.claim == 'true'\n/);
+  assert.match(STEPS[made].script, /run: node "\$\{\{ github\.action_path \}\}\/scripts\/claim-proof\.js"/);
+});
+
+// A `run:` step of a composite action has no runtime token, so only a `uses:`
+// can upload into the run. One line ending in the generator's off-server test.
+test('action.yml: the proof\'s upload is a pinned uses: with a one-day, must-have-a-file artifact', () => {
+  const upload = step('Upload the run\'s proof');
+  assert.match(upload, /\n\s+id: claim-upload\n/);
+  assert.match(upload, /\n {6}if: steps\.plan\.outputs\.claim == 'true' && steps\.github-host\.outputs\.flavor != 'ghes'\n/);
+  assert.match(upload, /\n {6}uses: actions\/upload-artifact@v4\n/);
+  assert.match(upload, /\n {8}name: \$\{\{ steps\.claim-proof\.outputs\.artifact_name \}\}\n/);
+  assert.match(upload, /\n {8}path: \$\{\{ steps\.claim-proof\.outputs\.artifact_path \}\}\n/);
+  assert.match(upload, /\n {8}retention-days: 1\n/);
+  assert.match(upload, /\n {8}if-no-files-found: error\n/);
+  // The proof's own file is never what is uploaded.
+  assert.doesNotMatch(upload, /proof_path/);
+});
+
+test('action.yml: the claim\'s refusal reaches the reader, the report and the gate, and the gate stays last', () => {
+  assert.match(header('Read the verification job'), /\n\s+CLAIM: \$\{\{ steps\.plan\.outputs\.claim \}\}\n/);
+  assert.match(step('Build the verification report'), /--claim-refusal "\$\{\{ steps\.job\.outputs\.claim_refusal \}\}" \\\n/);
+  const gate = STEPS[STEPS.length - 1];
+  assert.equal(gate.name, 'Fail the job when the verification did');
+  assert.match(gate.header, /\n\s+CLAIM_REFUSAL: \$\{\{ steps\.job\.outputs\.claim_refusal \}\}/);
+});
+
+// The fork run's token cannot comment, and the platform publishes the job.
+test('action.yml: a claimed run posts no comment', () => {
+  assert.match(
+    header('Post the report on the pull request'),
+    /\(github\.event_name == 'pull_request' \|\| github\.event_name == 'issue_comment'\) &&\n\s+steps\.plan\.outputs\.claim != 'true'\n/,
+  );
+});
+
+/**
+ * The platform step from its arguments to the CLI, run with a stub `ironbee`
+ * that prints its arguments and the proof it found in its environment.
+ */
+function platformCall(env) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claim-'));
+  fs.mkdirSync(path.join(dir, '.ironbee'));
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'ironbee-stub-'));
+  fs.writeFileSync(path.join(bin, 'ironbee'), [
+    '#!/usr/bin/env bash',
+    'printf \'argv=%s\\n\' "$*"',
+    'printf \'proof=%s\\n\' "${IRONBEE_CLAIM_PROOF:-}"',
+    '',
+  ].join('\n'), { mode: 0o755 });
+  runPiece('Run platform verification', 'ARGS=()', 'EXIT_CODE=$?', { 'github.action_path': ROOT }, dir, {
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    CLI_ARGS: '--port\n3000\n--pr\n7\n--json',
+    USER_PROMPT: '',
+    INPUT_APP_SECRET_HEADERS: 'X-Bypass: s3cret',
+    ...env,
+  });
+  return fs.readFileSync(path.join(dir, '.ironbee', 'raw-output.txt'), 'utf8');
+}
+
+// The proof stays out of argv, where the process list shows it, and a claim
+// sends no header.
+test('platform run: a claim hands the CLI its proof in the environment alone', () => {
+  const proofPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'proof-')), 'proof');
+  const proof = 'ab'.repeat(32);
+  fs.writeFileSync(proofPath, proof, { mode: 0o600 });
+
+  const claimed = platformCall({ CLAIM: 'true', CLAIM_PROOF_PATH: proofPath });
+  assert.match(claimed, /^argv=verify run web --port 3000 --pr 7 --json$/m);
+  assert.match(claimed, new RegExp(`^proof=${proof}$`, 'm'));
+
+  const keyed = platformCall({ CLAIM: 'false', CLAIM_PROOF_PATH: '' });
+  assert.match(keyed, /^argv=verify run web --port 3000 --pr 7 --json --secret-header X-Bypass: s3cret$/m);
+  assert.match(keyed, /^proof=$/m);
 });
 
 // ─── The job's Node.js ───────────────────────────────────────────────────────
