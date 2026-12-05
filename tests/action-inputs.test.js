@@ -411,7 +411,7 @@ test('action.yml: neither outcome path stages anything but what the fix touched'
     const body = step(name);
     // `git add` only ever names a path: the IronBee setup's, when it is kept.
     assert.doesNotMatch(body, /git add(?! -A -- "\$SETUP_PATH")/, name);
-    assert.match(body, /git reset -q \|\| true\n\s+node "\$\{\{ github\.action_path \}\}\/scripts\/fix-paths\.js" stage \.ironbee\/fix-paths/, name);
+    assert.match(body, /git reset -q \|\| true\n\s+PATH="\$ACTION_PATH" node "\$\{\{ github\.action_path \}\}\/scripts\/fix-paths\.js" stage \.ironbee\/fix-paths/, name);
     // The exclusions still apply on top.
     assert.match(body, /git reset HEAD -- \.ironbee\//, name);
     assert.match(body, /git reset HEAD -- \.mcp\.json \.gitignore \.claude\//, name);
@@ -505,7 +505,7 @@ function stagedAfterCommitStep(name, dir, excludeFiles) {
     COMMIT_CHECK[name],
     { 'github.action_path': ROOT, 'steps.plan.outputs.exclude_files': excludeFiles },
     dir,
-    {},
+    { ACTION_PATH: process.env.PATH },
   );
   return execFileSync('git', ['diff', '--cached', '--name-only'], { cwd: dir, encoding: 'utf8' }).trim().split('\n').filter(Boolean).sort();
 }
@@ -984,7 +984,7 @@ function checkoutWithContents({ partial = false, refuse = false } = {}) {
   if (refuse) {
     git('config', 'uploadpackfilter.blob:none.allow', 'false');
   }
-  return { dir, forkPoint };
+  return { dir, forkPoint, upstream };
 }
 
 /** The checkout's own config file, as git keeps it. */
@@ -1056,6 +1056,24 @@ test('fetch: a filtered fetch that fails leaves no setting behind, and the histo
   assert.deepEqual(missingObjects(dir), []);
 });
 
+// The history came and one ref could not be updated after it: the fetch
+// fails, the checkout is whole, and contents are missing. Without the filter
+// they could never be fetched, so it stays.
+test('fetch: a filtered fetch that brings the history and fails on a ref keeps its filter, and the missing contents still come', () => {
+  const { dir, forkPoint, upstream } = checkoutWithContents();
+  execFileSync('git', ['branch', 'clash/x', 'main'], { cwd: upstream });
+  execFileSync('git', ['update-ref', 'refs/remotes/origin/clash', 'HEAD'], { cwd: dir });
+  fetchHistory(dir, 'github-hosted');
+
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+  assert.equal(git('rev-parse', '--is-shallow-repository'), 'false');
+  assert.equal(git('config', '--get', 'remote.origin.promisor'), 'true');
+  assert.equal(git('config', '--get', 'remote.origin.partialclonefilter'), 'blob:none');
+  assert.notDeepEqual(missingObjects(dir), []);
+  assert.equal(git('show', 'HEAD~2:app.txt'), 'fork point');
+  assert.equal(git('merge-base', 'HEAD', 'origin/main'), forkPoint);
+});
+
 // A job that checked out with a filter of its own needs it: without it, the
 // contents it left out could never be fetched. Whatever the fetch does, the
 // settings stay as they were.
@@ -1107,10 +1125,10 @@ test('action.yml: the proof is made and uploaded after the CLI install, before t
 
   assert.match(STEPS[made].header, /\n\s+id: claim-proof\n\s+if: steps\.plan\.outputs\.claim == 'true'\n/);
   // On the action's own Node.js, as every step that runs node is.
-  assert.match(STEPS[made].header, /\n\s+NODE_BIN: \$\{\{ steps\.node\.outputs\.bin \}\}/);
+  assert.match(STEPS[made].header, /\n\s+ACTION_BIN: \$\{\{ steps\.node\.outputs\.path \}\}/);
   assert.match(
     STEPS[made].script,
-    /run: \|\n\s+export PATH="\$\{NODE_BIN:\+\$NODE_BIN:\}\$PATH"\n\s+node "\$\{\{ github\.action_path \}\}\/scripts\/claim-proof\.js"/,
+    /run: \|\n\s+export PATH="\$\{ACTION_BIN:\+\$ACTION_BIN:\}\$PATH"\n\s+node "\$\{\{ github\.action_path \}\}\/scripts\/claim-proof\.js"/,
   );
 });
 
@@ -1196,7 +1214,7 @@ test('plan: a rewritten base is told from a changed one by the trees alone, fetc
   assert.ok(missing > 0);
 
   const answer = (before) => runPiece(
-    'Resolve the verification plan', 'BASE_USABLE=false', 'export BASE_USABLE BASE_EMPTY', {}, dir,
+    'Resolve the verification plan', 'has_commit() {', 'export BASE_USABLE BASE_EMPTY', {}, dir,
     { BEFORE_SHA: before, COMMIT_SHA: sameTree }, 'echo "$BASE_USABLE $BASE_EMPTY"',
   ).trim();
   assert.equal(answer(git('rev-parse', 'HEAD')), 'true true');
@@ -1209,6 +1227,41 @@ test('plan: a rewritten base is told from a changed one by the trees alone, fetc
   assert.equal(missingObjects(dir).length, missing);
 });
 
+// A force-push leaves its old tip on the server, and one that serves any
+// commit by id hands it back. Fetched to answer whether it is here, it would
+// count as the base, and the run would review the amend's delta alone.
+test('plan: a base a force-push left behind is looked up without fetching it, even from a server that serves it', () => {
+  const upstream = fs.mkdtempSync(path.join(os.tmpdir(), 'upstream-'));
+  const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' }).trim();
+  git(upstream, 'init', '-q', '-b', 'main');
+  git(upstream, 'config', 'uploadpack.allowFilter', 'true');
+  git(upstream, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+  for (const text of ['a', 'b']) {
+    fs.writeFileSync(path.join(upstream, 'app.txt'), `${text}\n`);
+    git(upstream, 'add', 'app.txt');
+    git(upstream, 'commit', '-q', '-m', text);
+  }
+  const orphan = git(upstream, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(upstream, 'app.txt'), 'b, amended\n');
+  git(upstream, 'commit', '-q', '-a', '--amend', '-m', 'b, amended');
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'checkout-')), 'repo');
+  execFileSync('git', ['clone', '-q', '--depth', '1', `file://${upstream}`, dir]);
+  fetchHistory(dir, 'github-hosted');
+  const head = git(dir, 'rev-parse', 'HEAD');
+  const here = (commit) => spawnSync('git', ['rev-list', '-n', '1', '--missing=print', `${commit}^{commit}`], { cwd: dir }).status === 0;
+
+  const answer = runPiece(
+    'Resolve the verification plan', 'has_commit() {', 'export PARENT_SHA', {}, dir,
+    { BEFORE_SHA: orphan, COMMIT_SHA: head }, 'echo "$BASE_USABLE $BASE_EMPTY $PARENT_SHA"',
+  ).trim();
+  assert.equal(answer, `false false ${git(dir, 'rev-parse', 'HEAD~1')}`);
+  assert.equal(here(orphan), false);
+
+  // The server does serve it: a lookup that may fetch brings it back.
+  assert.equal(spawnSync('git', ['cat-file', '-e', `${orphan}^{commit}`], { cwd: dir }).status, 0);
+  assert.equal(here(orphan), true);
+});
+
 // ─── The Node.js the action runs on ──────────────────────────────────────────
 //
 // setup-node writes its directory to the job's PATH, and every later step of
@@ -1216,9 +1269,10 @@ test('plan: a rewritten base is told from a changed one by the trees alone, fetc
 // first on its own steps' PATH alone, and the application's commands keep the
 // job's.
 
-const ACTION_EXPORT = 'export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"';
-const ACTION_PATH = 'ACTION_PATH="${NODE_BIN:+$NODE_BIN:}$PATH"';
-const NODE_BIN_ENV = 'NODE_BIN: ${{ steps.node.outputs.bin }}';
+const ACTION_EXPORT = 'export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"';
+const ACTION_PATH = 'ACTION_PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"';
+const ACTION_BIN_ENV = 'ACTION_BIN: ${{ steps.node.outputs.path }}';
+const ACTION_TOOLS_ENV = 'ACTION_TOOLS: ${{ steps.node.outputs.tools }}';
 
 /**
  * Where a script calls one of the action's own tools (`node`, `npm`, `npx`,
@@ -1265,8 +1319,8 @@ test("action.yml: every call of node, npm, npx, ironbee or claude runs with the 
   assert.ok(callers.length >= 20, `only ${String(callers.length)} steps found — the detector broke`);
   const unprotected = [];
   for (const s of callers) {
-    if (!s.header.split('\n').map((line) => line.trim()).includes(NODE_BIN_ENV)) {
-      unprotected.push(`${s.name}: no ${NODE_BIN_ENV}`);
+    if (!s.header.split('\n').map((line) => line.trim()).includes(ACTION_BIN_ENV)) {
+      unprotected.push(`${s.name}: no ${ACTION_BIN_ENV}`);
     }
     const exported = s.script.indexOf(ACTION_EXPORT);
     const named = s.script.indexOf(ACTION_PATH);
@@ -1297,11 +1351,11 @@ const quote = (text) => `'${String(text).replace(/'/g, "'\\''")}'`;
 
 /**
  * A job on a Node.js of its own (or none, with `withoutNode`), and the
- * action's Node.js beside it: stub `node`, `npm` and `npx` in each, and the
- * action's `ironbee`, each writing `<whose> <name>` to one log. The action's
- * `node` then runs the real one, so its scripts still run. The job's PATH
- * holds only links to the system tools besides, never a Node.js of the machine
- * running these tests.
+ * action's Node.js beside it: stub `node`, `npm` and `npx` in each, and in the
+ * action's own prefix its `ironbee`, each writing `<whose> <name>` to one log.
+ * The action's `node` then runs the real one, so its scripts still run. The
+ * job's PATH holds only links to the system tools besides, never a Node.js of
+ * the machine running these tests.
  */
 function nodeWorld({ withoutNode = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'node world '));
@@ -1323,10 +1377,11 @@ function nodeWorld({ withoutNode = false } = {}) {
   for (const name of ['npm', 'npx']) {
     stub(actionBin, 'action', name);
   }
-  stub(actionBin, 'action', 'ironbee', 'node -e 0\n');
+  const toolsBin = path.join(root, 'runner temp', 'ironbee-tools', 'bin');
+  stub(toolsBin, 'action', 'ironbee', 'node -e 0\n');
   const tools = path.join(root, 'tools');
   fs.mkdirSync(tools);
-  for (const name of ['bash', 'sh', 'mkdir', 'nohup', 'cat', 'sleep', 'grep', 'rm', 'which']) {
+  for (const name of ['bash', 'sh', 'mkdir', 'nohup', 'cat', 'sleep', 'grep', 'rm', 'which', 'git', 'cut']) {
     const found = spawnSync('bash', ['-c', `command -v ${name}`], { encoding: 'utf8' }).stdout.trim();
     if (found.startsWith('/')) {
       fs.symlinkSync(found, path.join(tools, name));
@@ -1337,10 +1392,15 @@ function nodeWorld({ withoutNode = false } = {}) {
   return {
     log,
     work,
+    toolsBin,
     // What every step sees: the action never changes it.
     jobPath: [jobBin, tools].join(path.delimiter),
     // A step's runner files, never the ones of the process running these tests.
-    env: { NODE_BIN: actionBin, GITHUB_OUTPUT: path.join(root, 'step-output'), GITHUB_PATH: path.join(root, 'step-path') },
+    env: {
+      ACTION_BIN: `${toolsBin}${path.delimiter}${actionBin}`,
+      GITHUB_OUTPUT: path.join(root, 'step-output'),
+      GITHUB_PATH: path.join(root, 'step-path'),
+    },
     calls: () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean),
   };
 }
@@ -1424,15 +1484,160 @@ test("action steps: the action's own calls run on its Node.js, ahead of the job'
   assert.deepEqual(w.calls(), ['action npm', 'action ironbee', 'action node', 'action node']);
 });
 
-// The job's own Node.js 22 or newer: the action names none, and runs on the job's.
+// The job's own Node.js new enough: the action names only its tools' prefix,
+// and runs on the job's.
 test("action steps: with the job's own Node.js the action's steps run on it", () => {
   const w = nodeWorld();
   runPiece('Fail the job when the verification did', ACTION_EXPORT, null, { 'github.action_path': ROOT }, w.work, {
     ...w.env,
-    NODE_BIN: '',
+    ACTION_BIN: w.toolsBin,
     PATH: w.jobPath,
     MODE: 'local',
     LOCAL_VERDICT: 'pass',
   });
   assert.deepEqual(w.calls(), ['job node']);
+});
+
+// The action's global installs go to a prefix of its own, whichever Node.js
+// runs them: a job Node.js's own global prefix may be the system's, which the
+// runner user cannot write.
+test("action.yml: every global install goes to the action's own prefix, and nothing changes where another npm writes", () => {
+  const installLines = (script) => script.split('\n').filter((line) => /npm install -g/.test(line) && !line.trim().startsWith('#'));
+  const installs = STEPS.filter((s) => installLines(s.script).length > 0);
+  assert.deepEqual(installs.map((s) => s.name), ['Install IronBee CLI', 'Install IronBee DevTools', 'Install Claude Code CLI', 'Install Claude Code CLI for the fix round']);
+  for (const s of installs) {
+    for (const line of installLines(s.script)) {
+      assert.match(line, /^\s+npm install -g --prefix "\$ACTION_TOOLS" "@[a-z-]+\/[a-z-]+@\$\{VERSION\}"$/, s.name);
+    }
+    assert.ok(s.header.split('\n').map((line) => line.trim()).includes(ACTION_TOOLS_ENV), s.name);
+  }
+  assert.doesNotMatch(ACTION, /npm_config_prefix|NPM_CONFIG_PREFIX/i);
+});
+
+/** A package `@ironbee-ai/cli` whose `ironbee` logs its arguments to IRONBEE_FAKE_LOG. */
+function fakeCliTarball() {
+  const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-cli-'));
+  fs.mkdirSync(path.join(stage, 'package'));
+  fs.writeFileSync(path.join(stage, 'package', 'package.json'), JSON.stringify({ name: '@ironbee-ai/cli', version: '9.9.9', bin: { ironbee: 'cli.js' } }));
+  fs.writeFileSync(path.join(stage, 'package', 'cli.js'), [
+    '#!/usr/bin/env node',
+    "require('fs').appendFileSync(process.env.IRONBEE_FAKE_LOG, `ironbee ${process.argv.slice(2).join(' ')}\\n`);",
+    "console.log('9.9.9');",
+    '',
+  ].join('\n'));
+  const tarball = path.join(stage, 'cli.tgz');
+  execFileSync('tar', ['-czf', tarball, '-C', stage, 'package'], { env: { ...process.env, COPYFILE_DISABLE: '1' } });
+  return tarball;
+}
+
+// Real npm on the job's own Node.js, whose global prefix the runner user cannot
+// write: the CLI lands in the action's prefix, a later step of the action runs
+// it, and the application's commands do not find it.
+test("install: with real npm the IronBee CLI lands in the action's own prefix, which the action's steps find and the application's do not", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'real npm '));
+  const jobBin = path.join(root, 'job bin');
+  fs.mkdirSync(jobBin);
+  fs.symlinkSync(process.execPath, path.join(jobBin, 'node'));
+  fs.symlinkSync(fs.realpathSync(execFileSync('bash', ['-c', 'command -v npm'], { encoding: 'utf8' }).trim()), path.join(jobBin, 'npm'));
+  const tools = path.join(root, 'tools');
+  fs.mkdirSync(tools);
+  for (const name of ['bash', 'sh', 'mkdir', 'nohup', 'cat', 'which', 'git']) {
+    const found = spawnSync('bash', ['-c', `command -v ${name}`], { encoding: 'utf8' }).stdout.trim();
+    if (found.startsWith('/')) {
+      fs.symlinkSync(found, path.join(tools, name));
+    }
+  }
+  const jobPrefix = path.join(root, 'job prefix');
+  fs.mkdirSync(jobPrefix, { mode: 0o555 });
+  const prefix = path.join(root, 'runner temp', 'ironbee-tools');
+  const work = path.join(root, 'checkout');
+  fs.mkdirSync(path.join(work, '.ironbee', 'artifacts'), { recursive: true });
+  const log = path.join(root, 'fake.log');
+  fs.writeFileSync(log, '');
+  fs.writeFileSync(path.join(root, 'npmrc'), '');
+  const output = path.join(root, 'output');
+  fs.writeFileSync(output, '');
+  const tarball = fakeCliTarball();
+  const env = {
+    PATH: [jobBin, tools].join(path.delimiter),
+    ACTION_BIN: path.join(prefix, 'bin'),
+    ACTION_TOOLS: prefix,
+    NPM_CONFIG_PREFIX: jobPrefix,
+    npm_config_userconfig: path.join(root, 'npmrc'),
+    npm_config_cache: path.join(root, 'npm cache'),
+    npm_config_offline: 'true',
+    npm_config_update_notifier: 'false',
+    npm_config_audit: 'false',
+    npm_config_fund: 'false',
+    IRONBEE_FAKE_LOG: log,
+    GITHUB_OUTPUT: output,
+    GITHUB_PATH: path.join(root, 'github-path'),
+  };
+
+  // Without the prefix the job's own global prefix refuses it, where permissions hold.
+  if (process.getuid() !== 0) {
+    const refused = spawnSync(path.join(jobBin, 'npm'), ['install', '-g', `@ironbee-ai/cli@file:${tarball}`], { env, encoding: 'utf8' });
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.stderr, /EACCES/);
+  }
+
+  const printed = runPiece('Install IronBee CLI', ACTION_EXPORT, 'id: install-cli', { 'inputs.ironbee_cli_version': `file:${tarball}` }, work, env);
+  assert.match(printed, /Installed @ironbee-ai\/cli version: 9\.9\.9/);
+  assert.ok(fs.existsSync(path.join(prefix, 'bin', 'ironbee')));
+  assert.ok(fs.readFileSync(output, 'utf8').includes(`ironbee-path=${path.join(prefix, 'bin', 'ironbee')}\n`));
+  assert.deepEqual(fs.readdirSync(jobPrefix), []);
+
+  runPiece('Setup IronBee for Claude', ACTION_EXPORT, null, { 'steps.plan.outputs.exclude_files': 'false' }, work, env);
+  runPiece('Start the application', 'mkdir -p .ironbee/artifacts', null, {}, work, {
+    ...env,
+    APP_BUILD_COMMAND: `command -v ironbee >> ${quote(log)} || echo "no ironbee" >> ${quote(log)}`,
+    APP_START_COMMAND: 'true',
+  });
+  assert.deepEqual(fs.readFileSync(log, 'utf8').split('\n').filter(Boolean), ['ironbee --version', 'ironbee install --client claude', 'no ironbee']);
+});
+
+/** A checkout with a fix to commit, a remote to push it to, and hooks that run `node`. */
+function fixToCommit(w) {
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: w.work, encoding: 'utf8' }).trim();
+  const remote = fs.mkdtempSync(path.join(os.tmpdir(), 'remote-'));
+  execFileSync('git', ['init', '-q', '--bare', remote]);
+  git('init', '-q', '-b', 'main');
+  git('config', 'user.name', 'github-actions[bot]');
+  git('config', 'user.email', 'bot@example.com');
+  fs.writeFileSync(path.join(w.work, '.gitignore'), '.ironbee/\n');
+  fs.writeFileSync(path.join(w.work, 'app.js'), 'broken\n');
+  git('add', '.');
+  git('commit', '-q', '-m', 'init');
+  git('remote', 'add', 'origin', remote);
+  fs.writeFileSync(path.join(w.work, 'app.js'), 'fixed\n');
+  fs.writeFileSync(path.join(w.work, '.ironbee', 'fix-paths'), 'app.js\0');
+  for (const hook of ['pre-commit', 'pre-push']) {
+    fs.writeFileSync(path.join(w.work, '.git', 'hooks', hook), '#!/bin/sh\nnode -e 0\n', { mode: 0o755 });
+  }
+  return { remote, head: git('rev-parse', 'HEAD') };
+}
+
+// The repository's own hooks are the application's code: the commit and the
+// push run them on the job's PATH, and only the action's own call names its.
+test("commit: the repository's own hooks run on the job's Node.js, and the action's own call on its", () => {
+  const w = nodeWorld();
+  const { remote } = fixToCommit(w);
+  runPiece('Commit the fixes to the pull request branch', 'ACTION_PATH=', null, { 'github.action_path': ROOT, 'steps.plan.outputs.exclude_files': 'true' }, w.work, {
+    ...w.env,
+    PATH: w.jobPath,
+    HEAD_REF: 'fix-branch',
+  });
+  // fix-paths.js, the pre-commit hook, the pre-push hook.
+  assert.deepEqual(w.calls(), ['action node', 'job node', 'job node']);
+  assert.match(execFileSync('git', ['rev-parse', 'refs/heads/fix-branch'], { cwd: remote, encoding: 'utf8' }), /^[0-9a-f]{40}/);
+
+  const fixPr = nodeWorld();
+  const { head } = fixToCommit(fixPr);
+  runPiece('Create fix PR', 'ACTION_PATH=', '# Move the fix commits onto their own branch', {
+    'github.action_path': ROOT,
+    'github.sha': head,
+    'steps.plan.outputs.exclude_files': 'true',
+  }, fixPr.work, { ...fixPr.env, PATH: fixPr.jobPath, GITHUB_RUN_ID: '1' });
+  // fix-paths.js, the pre-commit hook.
+  assert.deepEqual(fixPr.calls(), ['action node', 'job node']);
 });

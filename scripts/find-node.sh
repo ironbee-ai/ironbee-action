@@ -4,41 +4,22 @@
 # actions/setup-node writes its directory there, and every later step of the
 # job, the user's own included, would then run on it. In order: the job's own
 # `node` when it is new enough, the runner's tool cache, a checked download.
-# Writes `bin=<directory>` as a step output, empty when the job's own is used.
+# Writes as step outputs `bin`, that Node.js's directory (empty when the job's
+# own is used), `tools`, the prefix the action installs its tools into, and
+# `path`, what the action's own steps put first on their PATH.
 # A shell script, because the job may have no Node.js at all.
 
 set -u -o pipefail
 
+# The oldest Node.js the action's tools run on, and the major it downloads.
+MINIMUM=22.16.0
 MAJOR=22
 DIST="${1:-https://nodejs.org/dist/latest-v${MAJOR}.x}"
-
-found() {
-  if [ -n "${GITHUB_OUTPUT:-}" ]; then
-    printf 'bin=%s\n' "$1" >> "$GITHUB_OUTPUT"
-  else
-    printf 'bin=%s\n' "$1"
-  fi
-  exit 0
-}
-
-# The major version `$1` reports when it runs, or nothing.
-major_of() {
-  "$1" -p 'process.versions.node.split(".")[0]' 2>/dev/null || true
-}
-
-runs_as_major() {
-  [ "$(major_of "$1")" = "$MAJOR" ]
-}
-
-JOB_MAJOR="$(major_of node)"
-if [ "${JOB_MAJOR:-0}" -ge "$MAJOR" ] 2>/dev/null; then
-  echo "The job's own Node.js $(node --version 2>/dev/null) ($(command -v node))"
-  found ""
-fi
 
 case "$(uname -s)" in
   Linux) OS=linux ;;
   Darwin) OS=darwin ;;
+  MINGW* | MSYS* | CYGWIN*) OS=win ;;
   *) OS="" ;;
 esac
 # The tool cache names an architecture as Node.js does, and so does nodejs.org
@@ -49,20 +30,93 @@ case "$(uname -m)" in
   *) ARCH="" ;;
 esac
 
+# A directory as this shell's PATH takes it: Git Bash on Windows reads none in
+# the form the runner names it.
+posix_path() {
+  if [ "$OS" = win ] && command -v cygpath > /dev/null 2>&1; then
+    cygpath -u "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+# The action's global installs go to a prefix of its own, never the global
+# prefix of the job's Node.js, which may not be the runner user's to write.
+# npm puts their commands in its bin/, on Windows in the prefix itself.
+TOOLS="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ironbee-tools"
+if [ "$OS" = win ]; then
+  TOOLS_BIN="$(posix_path "$TOOLS")"
+else
+  TOOLS_BIN="$TOOLS/bin"
+fi
+
+found() {
+  local outputs
+  outputs="$(printf 'bin=%s\ntools=%s\npath=%s' "$1" "$TOOLS" "$TOOLS_BIN${1:+:$1}")"
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    printf '%s\n' "$outputs" >> "$GITHUB_OUTPUT"
+  else
+    printf '%s\n' "$outputs"
+  fi
+  exit 0
+}
+
+# The version `$1` reports when it runs, or nothing.
+version_of() {
+  "$1" -p 'process.versions.node' 2>/dev/null || true
+}
+
+# Whether `$1` is MINIMUM or newer, compared part by part as numbers.
+new_enough() {
+  local have want i
+  IFS=. read -r -a have <<< "$1"
+  IFS=. read -r -a want <<< "$MINIMUM"
+  if [ "${#have[@]}" -ne 3 ]; then
+    return 1
+  fi
+  for i in 0 1 2; do
+    case "${have[$i]}" in
+      '' | *[!0-9]*) return 1 ;;
+    esac
+    if [ "${have[$i]}" -gt "${want[$i]}" ]; then
+      return 0
+    fi
+    if [ "${have[$i]}" -lt "${want[$i]}" ]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+JOB_VERSION="$(version_of node)"
+if new_enough "$JOB_VERSION"; then
+  echo "The job's own Node.js $JOB_VERSION ($(command -v node))"
+  found ""
+fi
+
 # The tool cache's layout, as actions/setup-node writes it: <version>/<arch>/
-# with <version>/<arch>.complete beside it once the copy is whole.
-if [ -n "${RUNNER_TOOL_CACHE:-}" ] && [ -n "$ARCH" ] && [ -d "$RUNNER_TOOL_CACHE/node" ]; then
+# with <version>/<arch>.complete beside it once the copy is whole. The newest
+# 22 that qualifies first, else the newest of the lowest major above it.
+if [ -n "${RUNNER_TOOL_CACHE:-}" ] && [ -n "$ARCH" ]; then
+  CACHE="$(posix_path "$RUNNER_TOOL_CACHE")/node"
   VERSIONS="$(
-    for dir in "$RUNNER_TOOL_CACHE/node/$MAJOR".*; do
+    for dir in "$CACHE"/*; do
       version="${dir##*/}"
-      if [[ "$version" =~ ^$MAJOR\.[0-9]+\.[0-9]+$ ]] && [ -f "$dir/$ARCH.complete" ]; then
+      if [ -f "$dir/$ARCH.complete" ] && new_enough "$version"; then
         echo "$version"
       fi
-    done | sort -t. -k1,1nr -k2,2nr -k3,3nr
+    done | sort -t. -k1,1n -k2,2nr -k3,3nr
   )"
   for version in $VERSIONS; do
-    BIN="$RUNNER_TOOL_CACHE/node/$version/$ARCH/bin"
-    if [ -x "$BIN/node" ] && runs_as_major "$BIN/node"; then
+    # Windows keeps node.exe in the architecture's directory, the others in bin/.
+    if [ "$OS" = win ]; then
+      BIN="$CACHE/$version/$ARCH"
+      NODE="$BIN/node.exe"
+    else
+      BIN="$CACHE/$version/$ARCH/bin"
+      NODE="$BIN/node"
+    fi
+    if [ -x "$NODE" ] && new_enough "$(version_of "$NODE")"; then
       echo "Node.js $version from the runner's tool cache ($BIN)"
       found "$BIN"
     fi
@@ -79,8 +133,12 @@ sha256_of() {
   fi
 }
 
+# A transfer that stalls or crawls fails, and is tried again, rather than
+# holding the job until its timeout.
 fetch() {
-  curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused --connect-timeout 20 -o "$2" "$1"
+  curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused --retry-max-time 600 \
+    --connect-timeout 20 --speed-limit 1024 --speed-time 30 --max-time 300 \
+    -o "$2" "$1"
 }
 
 # A directory of the action's own, whole or not there at all: the build is
@@ -88,8 +146,8 @@ fetch() {
 download() {
   local root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ironbee-node"
   local work line expected file name actual
-  if [ -z "$OS" ] || [ -z "$ARCH" ]; then
-    echo "::warning::nodejs.org has no Node.js build this action can fetch for $(uname -s) on $(uname -m)"
+  if [ -z "$OS" ] || [ -z "$ARCH" ] || [ "$OS" = win ]; then
+    echo "::warning::this action downloads no Node.js for $(uname -s) on $(uname -m)"
     return 1
   fi
   mkdir -p "$root" || return 1
@@ -114,18 +172,27 @@ download() {
     return 1
   fi
   actual="$(sha256_of "$work/$file")"
-  if [ "$actual" != "$expected" ]; then
-    echo "::warning::$file does not match its SHA-256 in $DIST/SHASUMS256.txt${actual:+ }${actual:-, and no SHA-256 tool was found to check it}; not used"
+  if [ -z "$actual" ]; then
+    echo "::warning::no SHA-256 tool (sha256sum, shasum or openssl) to check $file with, so it is not used"
     rm -rf "$work"
     return 1
   fi
-  if ! tar -xzf "$work/$file" -C "$work" || ! runs_as_major "$work/$name/bin/node"; then
-    echo "::warning::$file did not unpack into a Node.js $MAJOR that runs here"
+  if [ "$actual" != "$expected" ]; then
+    echo "::warning::$file does not match its SHA-256 in $DIST/SHASUMS256.txt, so it is not used. Expected: $expected. Downloaded: $actual."
+    rm -rf "$work"
+    return 1
+  fi
+  if ! tar -xzf "$work/$file" -C "$work" || ! new_enough "$(version_of "$work/$name/bin/node")"; then
+    echo "::warning::$file did not unpack into a Node.js $MINIMUM or newer that runs here"
     rm -rf "$work"
     return 1
   fi
   rm -rf "${root:?}/$name"
-  mv "$work/$name" "$root/$name" || return 1
+  if ! mv "$work/$name" "$root/$name"; then
+    echo "::warning::could not move the unpacked $name into $root"
+    rm -rf "$work"
+    return 1
+  fi
   rm -rf "$work"
   echo "Node.js ${name#node-v} from nodejs.org, checked against its SHA-256 ($root/$name/bin)"
   DOWNLOADED="$root/$name/bin"
@@ -136,10 +203,10 @@ if download; then
   found "$DOWNLOADED"
 fi
 
-if [ -n "$JOB_MAJOR" ]; then
-  JOB_NODE="the job's own Node.js is $(node --version 2>/dev/null)"
+if [ -n "$JOB_VERSION" ]; then
+  JOB_NODE="the job's own Node.js is $JOB_VERSION"
 else
   JOB_NODE="the job has no Node.js of its own"
 fi
-echo "::error::This action needs Node.js $MAJOR or newer: $JOB_NODE, the runner's tool cache has no complete Node.js $MAJOR, and none could be downloaded from nodejs.org. Provide one before the action, for example with actions/setup-node and node-version: $MAJOR."
+echo "::error::This action needs Node.js $MINIMUM or newer: $JOB_NODE, the runner's tool cache has none, and none could be downloaded from nodejs.org. Provide one before the action, for example with actions/setup-node and node-version: $MAJOR."
 exit 1

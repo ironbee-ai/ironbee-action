@@ -367,7 +367,7 @@ function resolvePushBase({ beforeSha, baseUsable, baseEmpty, parentSha }) {
  * seen. Deriving would leave the run with no changeset while the prompt asks
  * the agent to read one, so the event's own numbers are passed instead.
  *
- * `baseUsable` is decided by the caller (a `git cat-file -e` on the base SHA),
+ * `baseUsable` is decided by the caller (a lookup of the base SHA in the checkout),
  * because the first push of a branch reports an all-zero SHA and a force-push
  * can report one this checkout does not have — both of which are forty hex
  * characters and pass every shape check on the way to failing at the checkout.

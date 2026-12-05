@@ -18,32 +18,35 @@ const OS = process.platform === 'darwin' ? 'darwin' : 'linux';
 const ARCH = os.arch();
 const OTHER_ARCH = ARCH === 'x64' ? 'arm64' : 'x64';
 const BASH = execFileSync('bash', ['-c', 'command -v bash'], { encoding: 'utf8' }).trim();
+const SYSTEM_TOOLS = ['bash', 'uname', 'sort', 'grep', 'head', 'cut', 'awk', 'curl', 'tar', 'gzip', 'xz', 'mktemp', 'mkdir', 'mv', 'rm', 'cat', 'sha256sum', 'shasum', 'openssl', 'perl'];
 
 const temporary = (prefix) => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 
 /**
- * A directory of links to the system tools the script uses and nothing else,
- * so a Node.js installed on the machine running these tests is never found.
+ * A directory of links to the system tools the script uses, less `without`,
+ * and nothing else, so a Node.js installed on the machine running these tests
+ * is never found.
  */
-const TOOLS = (() => {
+function tools(without = []) {
   const dir = temporary('find-node-tools-');
-  for (const name of ['bash', 'uname', 'sort', 'grep', 'head', 'cut', 'awk', 'curl', 'tar', 'gzip', 'xz', 'mktemp', 'mkdir', 'mv', 'rm', 'cat', 'sha256sum', 'shasum', 'openssl', 'perl']) {
+  for (const name of SYSTEM_TOOLS.filter((candidate) => !without.includes(candidate))) {
     const found = spawnSync('bash', ['-c', `command -v ${name}`], { encoding: 'utf8' }).stdout.trim();
     if (found.startsWith('/')) {
       fs.symlinkSync(found, path.join(dir, name));
     }
   }
   return dir;
-})();
+}
+const TOOLS = tools();
 
-/** A `node` in `dir` that reports `version`, as the script asks it. */
-function nodeStub(dir, version) {
+/** A `node` (or `file`) in `dir` that reports `version`, as the script asks it. */
+function nodeStub(dir, version, file = 'node') {
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'node'), [
+  fs.writeFileSync(path.join(dir, file), [
     '#!/bin/sh',
     'case "$1" in',
     `  --version) echo "v${version}" ;;`,
-    `  -p) echo "${version.split('.')[0]}" ;;`,
+    `  -p) echo "${version}" ;;`,
     `  *) echo "node ${version}" ;;`,
     'esac',
     '',
@@ -51,11 +54,18 @@ function nodeStub(dir, version) {
   return dir;
 }
 
-/** A tool cache as actions/setup-node lays it out: `{ version, arch, complete }` each. */
-function toolCache(entries) {
+/**
+ * A tool cache as actions/setup-node lays it out, `{ version, arch, complete }`
+ * each: `<version>/<arch>/bin/node`, or on Windows `<version>/<arch>/node.exe`.
+ */
+function toolCache(entries, { windows = false } = {}) {
   const root = temporary('find-node-cache-');
   for (const { version, arch = ARCH, complete = true } of entries) {
-    nodeStub(path.join(root, 'node', version, arch, 'bin'), version);
+    if (windows) {
+      nodeStub(path.join(root, 'node', version, arch), version, 'node.exe');
+    } else {
+      nodeStub(path.join(root, 'node', version, arch, 'bin'), version);
+    }
     if (complete) {
       fs.writeFileSync(path.join(root, 'node', version, `${arch}.complete`), '');
     }
@@ -81,13 +91,13 @@ function dist({ version = '22.99.0', badSum = false } = {}) {
     `${badSum ? 'f'.repeat(64) : sum}  ${name}.tar.gz`,
     '',
   ].join('\n'));
-  return pathToFileURL(dir).href;
+  return { url: pathToFileURL(dir).href, sum };
 }
 
 const NOWHERE = pathToFileURL(path.join(os.tmpdir(), 'find-node-no-such-dist')).href;
 
-/** The script, run as the step runs it; what it wrote and printed. */
-function find({ jobBin = null, cache = null, distUrl = NOWHERE } = {}) {
+/** The script, run as the step runs it: what it wrote and printed. */
+function find({ jobBin = null, cache = null, distUrl = NOWHERE, toolsDir = TOOLS } = {}) {
   const files = temporary('find-node-files-');
   const runnerTemp = path.join(files, 'runner temp');
   fs.mkdirSync(runnerTemp);
@@ -98,7 +108,7 @@ function find({ jobBin = null, cache = null, distUrl = NOWHERE } = {}) {
   const result = spawnSync(BASH, [SCRIPT, distUrl], {
     encoding: 'utf8',
     env: {
-      PATH: [jobBin, TOOLS].filter(Boolean).join(path.delimiter),
+      PATH: [jobBin, toolsDir].filter(Boolean).join(path.delimiter),
       ...(cache ? { RUNNER_TOOL_CACHE: cache } : {}),
       RUNNER_TEMP: runnerTemp,
       GITHUB_OUTPUT: output,
@@ -108,99 +118,168 @@ function find({ jobBin = null, cache = null, distUrl = NOWHERE } = {}) {
   // Whatever happened, nothing went on the job's PATH.
   assert.equal(fs.readFileSync(githubPath, 'utf8'), '');
   const written = fs.readFileSync(output, 'utf8');
-  return {
-    status: result.status,
-    stdout: result.stdout,
-    stderr: result.stderr,
-    written,
-    bin: written.startsWith('bin=') ? written.slice('bin='.length).replace(/\n$/, '') : null,
-    runnerTemp,
-  };
+  const outputs = Object.fromEntries(written.split('\n').filter(Boolean)
+    .map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr, written, outputs, runnerTemp };
 }
 
 /** What a found Node.js reports, run for real. */
-const versionOf = (bin) => execFileSync(path.join(bin, 'node'), ['--version'], { encoding: 'utf8' }).trim();
+const versionOf = (bin, file = 'node') => execFileSync(path.join(bin, file), ['--version'], { encoding: 'utf8' }).trim();
 
-test("find node: the job's own Node.js 22 or newer is used, and nothing is looked up past it", () => {
-  for (const version of ['22.5.1', '24.0.0']) {
-    const result = find({
-      jobBin: nodeStub(temporary('find-node-job-'), version),
-      cache: toolCache([{ version: '22.11.0' }]),
-      distUrl: dist(),
-    });
+const jobNode = (version) => nodeStub(temporary('find-node-job-'), version);
+
+// The DevTools package the action installs needs 22.16.0, and a newer major
+// runs the action's tools as well.
+test("find node: the job's own Node.js 22.16.0 or newer is used, any major, and nothing is looked up past it", () => {
+  for (const version of ['22.16.0', '22.20.1', '24.0.0']) {
+    const result = find({ jobBin: jobNode(version), cache: toolCache([{ version: '22.20.0' }]), distUrl: dist().url });
     assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.equal(result.written, 'bin=\n', version);
-    assert.match(result.stdout, new RegExp(`The job's own Node\\.js v${version.replace(/\./g, '\\.')}`));
+    assert.equal(result.outputs.bin, '', version);
+    assert.match(result.stdout, new RegExp(`The job's own Node\\.js ${version.replace(/\./g, '\\.')} `));
   }
 });
 
+test("find node: the job's own Node.js below 22.16.0 is passed over", () => {
+  for (const version of ['22.15.9', '20.18.0', '22.16', 'not a version']) {
+    const cache = toolCache([{ version: '22.20.0' }]);
+    const result = find({ jobBin: jobNode(version), cache });
+    assert.equal(result.outputs.bin, path.join(cache, 'node', '22.20.0', ARCH, 'bin'), version);
+  }
+});
+
+// The action's tools go to a prefix of its own, whichever Node.js is used,
+// and its steps put that prefix's bin first, with the Node.js when there is one.
+test("find node: the action's tools have a prefix of their own under RUNNER_TEMP, first on its steps' PATH", () => {
+  const own = find({ jobBin: jobNode('22.16.0') });
+  const tools = path.join(own.runnerTemp, 'ironbee-tools');
+  assert.deepEqual(own.outputs, { bin: '', tools, path: path.join(tools, 'bin') });
+
+  const cache = toolCache([{ version: '22.20.0' }]);
+  const cached = find({ cache });
+  const bin = path.join(cache, 'node', '22.20.0', ARCH, 'bin');
+  const cachedTools = path.join(cached.runnerTemp, 'ironbee-tools');
+  assert.deepEqual(cached.outputs, { bin, tools: cachedTools, path: `${path.join(cachedTools, 'bin')}:${bin}` });
+});
+
 // The cache holds what the runner image or earlier setups left: several
-// versions, one still being copied, others for another architecture or major.
-test('find node: an older job Node.js is passed over for the newest complete Node.js 22 in the tool cache, used where it is', () => {
+// versions, one still being copied, others for another architecture, a release
+// candidate, and ones too old.
+test('find node: the newest complete Node.js 22 at 22.16.0 or newer in the tool cache is used where it is', () => {
   const cache = toolCache([
-    { version: '22.3.0' },
+    { version: '22.15.9' },
+    { version: '22.16.0' },
     { version: '22.9.0' },
-    { version: '22.11.0' },
-    { version: '22.12.0', complete: false },
-    { version: '22.20.0', arch: OTHER_ARCH },
-    { version: '22.13.0-rc.1' },
-    { version: '24.1.0' },
+    { version: '22.20.1' },
+    { version: '22.21.0', complete: false },
+    { version: '22.30.0', arch: OTHER_ARCH },
+    { version: '22.25.0-rc.1' },
+    { version: '24.3.0' },
     { version: '20.18.0' },
   ]);
-  const result = find({ jobBin: nodeStub(temporary('find-node-job-'), '20.18.0'), cache, distUrl: dist() });
+  const result = find({ jobBin: jobNode('20.18.0'), cache, distUrl: dist().url });
 
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.equal(result.bin, path.join(cache, 'node', '22.11.0', ARCH, 'bin'));
-  assert.equal(versionOf(result.bin), 'v22.11.0');
+  assert.equal(result.outputs.bin, path.join(cache, 'node', '22.20.1', ARCH, 'bin'));
+  assert.equal(versionOf(result.outputs.bin), 'v22.20.1');
   assert.deepEqual(fs.readdirSync(result.runnerTemp), []);
 });
 
-test('find node: a job with no Node.js of its own is served from the tool cache too', () => {
-  const cache = toolCache([{ version: '22.11.0' }]);
-  const result = find({ cache });
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.equal(result.bin, path.join(cache, 'node', '22.11.0', ARCH, 'bin'));
+test('find node: with no 22 that qualifies, the newest of the lowest newer major in the tool cache', () => {
+  const cache = toolCache([{ version: '22.15.9' }, { version: '24.1.0' }, { version: '24.3.0' }, { version: '26.0.0' }]);
+  assert.equal(find({ cache }).outputs.bin, path.join(cache, 'node', '24.3.0', ARCH, 'bin'));
+  // 22.16.0 itself qualifies, over a newer major.
+  const edge = toolCache([{ version: '22.16.0' }, { version: '24.3.0' }]);
+  assert.equal(find({ cache: edge }).outputs.bin, path.join(edge, 'node', '22.16.0', ARCH, 'bin'));
 });
 
-test('find node: a cached Node.js that does not run as 22 is passed over', () => {
-  const cache = toolCache([{ version: '22.11.0' }, { version: '22.12.0' }]);
-  fs.writeFileSync(path.join(cache, 'node', '22.12.0', ARCH, 'bin', 'node'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+test('find node: a job with no Node.js of its own is served from the tool cache too', () => {
+  const cache = toolCache([{ version: '22.20.0' }]);
   const result = find({ cache });
-  assert.equal(result.bin, path.join(cache, 'node', '22.11.0', ARCH, 'bin'));
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(result.outputs.bin, path.join(cache, 'node', '22.20.0', ARCH, 'bin'));
+});
+
+test('find node: a cached Node.js that does not run, or runs as another version, is passed over', () => {
+  const cache = toolCache([{ version: '22.20.0' }, { version: '22.21.0' }, { version: '22.22.0' }]);
+  fs.writeFileSync(path.join(cache, 'node', '22.22.0', ARCH, 'bin', 'node'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  nodeStub(path.join(cache, 'node', '22.21.0', ARCH, 'bin'), '22.15.0');
+  assert.equal(find({ cache }).outputs.bin, path.join(cache, 'node', '22.20.0', ARCH, 'bin'));
+});
+
+/**
+ * The script's tools with `uname` answering as Git Bash on a Windows runner
+ * does, and a `cygpath` that leaves a path as it is.
+ */
+function windowsTools() {
+  const dir = tools(['uname']);
+  fs.writeFileSync(path.join(dir, 'uname'), '#!/bin/sh\ncase "$1" in\n  -s) echo MINGW64_NT-10.0-20348 ;;\n  -m) echo x86_64 ;;\nesac\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, 'cygpath'), '#!/bin/sh\n[ "$1" = -u ] && shift\nprintf "%s\\n" "$1"\n', { mode: 0o755 });
+  return dir;
+}
+
+// A hosted Windows runner keeps node.exe in the architecture's directory, and
+// npm puts a prefix's commands in the prefix itself there.
+test("find node: on Windows the tool cache's node.exe is found where it is, and the tools' commands are the prefix's own", () => {
+  const cache = toolCache([{ version: '22.20.0', arch: 'x64' }, { version: '22.21.0', arch: 'x64', complete: false }], { windows: true });
+  const result = find({ cache, toolsDir: windowsTools(), distUrl: dist().url });
+
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const bin = path.join(cache, 'node', '22.20.0', 'x64');
+  const tools = path.join(result.runnerTemp, 'ironbee-tools');
+  assert.deepEqual(result.outputs, { bin, tools, path: `${tools}:${bin}` });
+  assert.equal(versionOf(bin, 'node.exe'), 'v22.20.0');
+});
+
+test('find node: on Windows nothing is downloaded, and the error says what the job can do', () => {
+  const result = find({ toolsDir: windowsTools(), distUrl: dist().url });
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /::warning::this action downloads no Node\.js for MINGW64_NT-10\.0-20348 on x86_64/);
+  assert.match(result.stdout, /::error::This action needs Node\.js 22\.16\.0 or newer/);
 });
 
 test('find node: with none cached, the official build is downloaded, checked against its SHA-256, and unpacked under RUNNER_TEMP', () => {
   const result = find({
-    jobBin: nodeStub(temporary('find-node-job-'), '20.18.0'),
-    cache: toolCache([{ version: '22.12.0', complete: false }, { version: '22.20.0', arch: OTHER_ARCH }]),
-    distUrl: dist(),
+    jobBin: jobNode('22.15.9'),
+    cache: toolCache([{ version: '22.21.0', complete: false }, { version: '22.30.0', arch: OTHER_ARCH }, { version: '22.15.9' }]),
+    distUrl: dist().url,
   });
 
   assert.equal(result.status, 0, result.stdout + result.stderr);
   const root = path.join(result.runnerTemp, 'ironbee-node');
-  assert.equal(result.bin, path.join(root, `node-v22.99.0-${OS}-${ARCH}`, 'bin'));
-  assert.equal(versionOf(result.bin), 'v22.99.0');
+  assert.equal(result.outputs.bin, path.join(root, `node-v22.99.0-${OS}-${ARCH}`, 'bin'));
+  assert.equal(versionOf(result.outputs.bin), 'v22.99.0');
   // Unpacked beside it and moved in: no download is left behind.
   assert.deepEqual(fs.readdirSync(root), [`node-v22.99.0-${OS}-${ARCH}`]);
 });
 
-test('find node: a download that does not match its SHA-256 is not used', () => {
-  const result = find({ distUrl: dist({ badSum: true }) });
+test('find node: a download that does not match its SHA-256 is not used, and both values are named', () => {
+  const { url, sum } = dist({ badSum: true });
+  const result = find({ distUrl: url });
 
   assert.equal(result.status, 1);
   assert.equal(result.written, '');
-  assert.match(result.stdout, /does not match its SHA-256/);
-  assert.match(result.stdout, /::error::This action needs Node\.js 22 or newer/);
+  assert.match(result.stdout, /does not match its SHA-256 in .*SHASUMS256\.txt, so it is not used\. Expected: f{64}\. Downloaded: ([0-9a-f]{64})\./);
+  assert.equal(result.stdout.match(/Downloaded: ([0-9a-f]{64})\./)[1], sum);
+  assert.match(result.stdout, /::error::This action needs Node\.js 22\.16\.0 or newer/);
   assert.deepEqual(fs.readdirSync(path.join(result.runnerTemp, 'ironbee-node')), []);
 });
 
-test('find node: with no Node.js 22 anywhere, the error says what the job can do', () => {
+test('find node: with no SHA-256 tool, a download is not used, and that is what the warning says', () => {
+  const result = find({ distUrl: dist().url, toolsDir: tools(['sha256sum', 'shasum', 'openssl']) });
+
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /::warning::no SHA-256 tool \(sha256sum, shasum or openssl\) to check node-v22\.99\.0-[a-z]+-[a-z0-9]+\.tar\.gz with, so it is not used/);
+  assert.doesNotMatch(result.stdout, /does not match/);
+  assert.deepEqual(fs.readdirSync(path.join(result.runnerTemp, 'ironbee-node')), []);
+});
+
+test('find node: with no Node.js 22.16.0 or newer anywhere, the error says what the job can do', () => {
   const none = find();
   assert.equal(none.status, 1);
   assert.equal(none.written, '');
-  assert.match(none.stdout, /::error::This action needs Node\.js 22 or newer: the job has no Node\.js of its own, the runner's tool cache has no complete Node\.js 22, and none could be downloaded from nodejs\.org\. Provide one before the action, for example with actions\/setup-node and node-version: 22\./);
+  assert.match(none.stdout, /::error::This action needs Node\.js 22\.16\.0 or newer: the job has no Node\.js of its own, the runner's tool cache has none, and none could be downloaded from nodejs\.org\. Provide one before the action, for example with actions\/setup-node and node-version: 22\./);
 
-  const old = find({ jobBin: nodeStub(temporary('find-node-job-'), '20.18.0'), cache: toolCache([{ version: '20.18.0' }]) });
+  const old = find({ jobBin: jobNode('22.15.9'), cache: toolCache([{ version: '22.15.9' }, { version: '20.18.0' }]) });
   assert.equal(old.status, 1);
-  assert.match(old.stdout, /the job's own Node\.js is v20\.18\.0/);
+  assert.match(old.stdout, /the job's own Node\.js is 22\.15\.9/);
 });
