@@ -253,29 +253,64 @@ test('find node: with none cached, the official build is downloaded, checked aga
   const root = path.join(result.runnerTemp, 'ironbee-node');
   assert.equal(result.outputs.bin, path.join(root, `node-v22.99.0-${OS}-${ARCH}`, 'bin'));
   assert.equal(versionOf(result.outputs.bin), 'v22.99.0');
-  // Unpacked beside it and moved in: no download is left behind.
-  assert.deepEqual(fs.readdirSync(root), [`node-v22.99.0-${OS}-${ARCH}`]);
+  // Unpacked beside it, moved in and marked complete: no download is left behind.
+  assert.deepEqual(fs.readdirSync(root).sort(), [`node-v22.99.0-${OS}-${ARCH}`, `node-v22.99.0-${OS}-${ARCH}.complete`]);
 });
 
 // The action used twice in one job: the second use takes the first one's
 // download as it is, and a download that would fail then loses nothing.
-test('find node: a later use in the same job takes the Node.js an earlier one downloaded, and fetches nothing', () => {
+test('find node: a later use in the same job takes the Node.js an earlier one completed, and fetches nothing', () => {
   const first = find({ distUrl: dist().url });
   assert.equal(first.status, 0, first.stdout + first.stderr);
+  const name = `node-v22.99.0-${OS}-${ARCH}`;
+  assert.deepEqual(fs.readdirSync(path.join(first.runnerTemp, 'ironbee-node')).sort(), [name, `${name}.complete`]);
 
   const second = find({ reuse: first.runnerTemp, distUrl: NOWHERE });
   assert.equal(second.status, 0, second.stdout + second.stderr);
   assert.equal(second.outputs.bin, first.outputs.bin);
   assert.match(second.stdout, /Node\.js 22\.99\.0 that this action downloaded earlier in the job/);
   assert.equal(versionOf(second.outputs.bin), 'v22.99.0');
-  assert.deepEqual(fs.readdirSync(path.join(first.runnerTemp, 'ironbee-node')), [`node-v22.99.0-${OS}-${ARCH}`]);
 });
 
-test('find node: a leftover Node.js under the action\'s directory that does not run is not used', () => {
+/** A copy of `version` under `runnerTemp`'s download directory, marked complete or not, whose `node` writes `ran` when run. */
+function leftover(runnerTemp, version, { marked, runs = true }) {
+  const name = `node-v${version}-${OS}-${ARCH}`;
+  const bin = path.join(runnerTemp, 'ironbee-node', name, 'bin');
+  nodeStub(bin, version);
+  const ran = path.join(runnerTemp, `${name}.ran`);
+  // A redirection, not `touch`: the script's PATH holds no such command.
+  const mark = `: > ${JSON.stringify(ran)}\n`;
+  const body = runs ? fs.readFileSync(path.join(bin, 'node'), 'utf8').replace('#!/bin/sh\n', `#!/bin/sh\n${mark}`) : `#!/bin/sh\n${mark}exit 1\n`;
+  fs.writeFileSync(path.join(bin, 'node'), body, { mode: 0o755 });
+  if (marked) {
+    fs.writeFileSync(path.join(runnerTemp, 'ironbee-node', `${name}.complete`), '');
+  }
+  return { bin, ran };
+}
+
+// The action reuses only what it completed itself: a copy it did not mark is
+// never run, whatever it would report, and neither is another major's.
+test('find node: a copy the action did not mark complete, or of another major, is never run', () => {
   const runnerTemp = temporary('find-node-leftover-');
-  const leftover = path.join(runnerTemp, 'ironbee-node', `node-v22.50.0-${OS}-${ARCH}`, 'bin');
-  fs.mkdirSync(leftover, { recursive: true });
-  fs.writeFileSync(path.join(leftover, 'node'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const unmarked = leftover(runnerTemp, '22.50.0', { marked: false });
+  const otherMajor = leftover(runnerTemp, '24.1.0', { marked: true });
+
+  const result = find({ reuse: runnerTemp, distUrl: NOWHERE });
+  assert.equal(result.status, 1);
+  assert.doesNotMatch(result.stdout, /downloaded earlier/);
+  assert.equal(fs.existsSync(unmarked.ran), false);
+  assert.equal(fs.existsSync(otherMajor.ran), false);
+  // Left where it is: the new download does not need its name.
+  const downloaded = find({ reuse: runnerTemp, distUrl: dist().url });
+  assert.equal(downloaded.status, 0, downloaded.stdout + downloaded.stderr);
+  assert.equal(downloaded.outputs.bin, path.join(runnerTemp, 'ironbee-node', `node-v22.99.0-${OS}-${ARCH}`, 'bin'));
+  assert.ok(fs.existsSync(unmarked.bin));
+  assert.equal(fs.existsSync(unmarked.ran), false);
+});
+
+test('find node: a copy marked complete whose node no longer runs is not used, and a new download takes its place', () => {
+  const runnerTemp = temporary('find-node-leftover-');
+  const broken = leftover(runnerTemp, '22.99.0', { marked: true, runs: false });
 
   const nothing = find({ reuse: runnerTemp, distUrl: NOWHERE });
   assert.equal(nothing.status, 1);
@@ -283,7 +318,9 @@ test('find node: a leftover Node.js under the action\'s directory that does not 
 
   const downloaded = find({ reuse: runnerTemp, distUrl: dist().url });
   assert.equal(downloaded.status, 0, downloaded.stdout + downloaded.stderr);
-  assert.equal(downloaded.outputs.bin, path.join(runnerTemp, 'ironbee-node', `node-v22.99.0-${OS}-${ARCH}`, 'bin'));
+  assert.equal(downloaded.outputs.bin, broken.bin);
+  assert.equal(versionOf(downloaded.outputs.bin), 'v22.99.0');
+  assert.ok(fs.existsSync(path.join(runnerTemp, 'ironbee-node', `node-v22.99.0-${OS}-${ARCH}.complete`)));
 });
 
 test('find node: a download that does not match its SHA-256 is not used, and both values are named', () => {
