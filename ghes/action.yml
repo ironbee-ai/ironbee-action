@@ -154,6 +154,15 @@ inputs:
     default: ''
 
   # ── What to verify, and what to do about it ────────────────────────
+  verification_type:
+    description: >-
+      What is verified — one of: web, api. "web" verifies a web application in
+      a browser. "api" verifies an API by calling it (HTTP, GraphQL, gRPC,
+      WebSocket), on the platform and on this runner alike; on this runner it
+      turns the backend DevTools on and the browser DevTools off, and installs
+      no browser.
+    required: false
+    default: 'web'
   verification_prompt:
     description: 'Additional instructions for the verification agent. Reaches whichever engine runs.'
     required: false
@@ -482,6 +491,7 @@ runs:
       env:
         ACTION_BIN: ${{ steps.node.outputs.path }}
         INPUT_VERIFICATION_MODE: ${{ inputs.verification_mode }}
+        INPUT_VERIFICATION_TYPE: ${{ inputs.verification_type }}
         INPUT_IRONBEE_API_KEY: ${{ inputs.ironbee_api_key }}
         INPUT_ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
         INPUT_CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude_code_oauth_token }}
@@ -604,10 +614,11 @@ runs:
         INPUT_APP_HEADERS: ${{ inputs.app_headers }}
         INPUT_APP_SECRET_HEADERS: ${{ inputs.app_secret_headers }}
         CLAIM: ${{ steps.plan.outputs.claim }}
+        VERIFICATION_TYPE: ${{ steps.plan.outputs.verification_type }}
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         # The headers the run will send, so a protection bypass passes here too.
-        # Only a platform run sends them; the local agent's browser does not.
+        # Only a platform run sends them; the local agent does not.
         # Read into this shell and handed to curl on stdin, never as arguments.
         HEADER_LINES=""
         if [ "${{ steps.plan.outputs.mode }}" = "platform" ]; then
@@ -633,17 +644,19 @@ runs:
           STATUS="000"
         fi
 
-        if [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ]; then
+        # An API commonly refuses a call without credentials: that is the API
+        # answering, not a login page standing in front of it.
+        if [ "$VERIFICATION_TYPE" = "api" ] && { [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ]; }; then
+          echo "::warning::$APP_URL answers $STATUS. If the API needs credentials, give the platform them in app_secret_headers, or say in verification_prompt how to obtain them."
+        elif [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ]; then
           echo "::error::$APP_URL answers $STATUS — it is behind deployment protection."
           echo "::error::The verification would report on the login page rather than on the application."
           echo "::error::Pass its bypass header in app_secret_headers, or verify the application on this runner instead: set app_start_command and app_port, and leave app_url empty."
           exit 1
-        fi
-
         # A connection failure is not a refusal. This runner and the IronBee
         # platform dial from different networks, so "unreachable from here" says
         # nothing about whether the run can reach it.
-        if [ "$STATUS" = "000" ]; then
+        elif [ "$STATUS" = "000" ]; then
           echo "::warning::$APP_URL did not answer from this runner. The verification runs from elsewhere and may still reach it."
         elif [ "${STATUS#3}" != "$STATUS" ]; then
           # A sign-in redirect to an identity provider, or http to https: the
@@ -653,9 +666,11 @@ runs:
           echo "$APP_URL answers $STATUS"
         fi
 
+    # A browser only for a web application: an API run's configuration keeps
+    # the browser DevTools off whatever else it says, so nothing launches one.
     - name: Restore Playwright browser cache
       id: playwright-cache
-      if: steps.plan.outputs.mode == 'local'
+      if: steps.plan.outputs.mode == 'local' && steps.plan.outputs.verification_type != 'api'
       uses: actions/cache@v4
       with:
         path: ~/.cache/ms-playwright
@@ -729,6 +744,7 @@ runs:
         PYTHON_DEVTOOLS_ENABLE: ${{ inputs.ironbee_python_devtools }}
         TERMINAL_DEVTOOLS_ENABLE: ${{ inputs.ironbee_terminal_devtools }}
         EXTRA_CONFIG: ${{ inputs.ironbee_extra_config }}
+        VERIFICATION_TYPE: ${{ steps.plan.outputs.verification_type }}
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         mkdir -p .ironbee/artifacts
@@ -814,6 +830,14 @@ runs:
             };
             merge(config, parsed);
           }
+          // An API is verified by calling it: the backend DevTools protocol
+          // calls, and no browser. Applied last, so no other setting turns the
+          // browser back on in a run that installs none.
+          if (process.env.VERIFICATION_TYPE === "api") {
+            const block = (value) => (value && typeof value === "object" && !Array.isArray(value) ? value : {});
+            config.browser = { ...block(config.browser), enable: false };
+            config.backend = { ...block(config.backend), enable: true };
+          }
           fs.writeFileSync(".ironbee/config.json", JSON.stringify(config, null, 2));
         '
 
@@ -864,7 +888,7 @@ runs:
         echo "Installed @ironbee-ai/devtools version: ${VERSION}"
 
     - name: Install Chromium and system dependencies
-      if: steps.plan.outputs.mode == 'local'
+      if: steps.plan.outputs.mode == 'local' && steps.plan.outputs.verification_type != 'api'
       shell: bash
       env:
         ACTION_BIN: ${{ steps.node.outputs.path }}
@@ -883,6 +907,7 @@ runs:
         DIFF_BASE: ${{ steps.plan.outputs.diff_base }}
         CAN_FIX: ${{ steps.plan.outputs.can_fix }}
         APP_PORT: ${{ steps.plan.outputs.target_port }}
+        VERIFICATION_TYPE: ${{ steps.plan.outputs.verification_type }}
         # Event text — a title, branch names — reaches the script as values only.
         # Each pair is one event's: a pull request's, or the comment step's.
         PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
@@ -933,6 +958,13 @@ runs:
           echo "Diff target: ${DIFF_TARGET}" >> "$PROMPT"
         fi
 
+        # The backend DevTools are the ones enabled for an API run.
+        if [ "$VERIFICATION_TYPE" = "api" ]; then
+          echo "" >> "$PROMPT"
+          echo "## What is verified" >> "$PROMPT"
+          echo "The application is an API. Verify it by calling it: make HTTP, GraphQL, gRPC or WebSocket requests to the running service and judge the responses. There is no browser in this run." >> "$PROMPT"
+        fi
+
         # App configuration
         if [ -n "${{ inputs.app_install_command }}" ] || [ -n "${{ inputs.app_build_command }}" ] || [ -n "${{ inputs.app_start_command }}" ] || [ -n "${{ inputs.app_url }}" ] || [ -n "$APP_PORT" ]; then
           echo "" >> "$PROMPT"
@@ -963,14 +995,21 @@ runs:
         echo "  - Cycle 1 (fail + fix) = cycle-1/" >> "$PROMPT"
         echo "  - Cycle 2 (re-verify) = cycle-2/" >> "$PROMPT"
         echo "  Do NOT create multiple directories for the same cycle (e.g. cycle-1-fail AND cycle-1-pass)." >> "$PROMPT"
-        echo "Directory structure:" >> "$PROMPT"
-        echo "  ${ARTIFACTS_DIR}/cycle-<N>/screenshots/" >> "$PROMPT"
-        echo "  ${ARTIFACTS_DIR}/cycle-<N>/recordings/" >> "$PROMPT"
-        echo "Examples:" >> "$PROMPT"
-        echo "  cycle-1/screenshots/homepage-before-fix.png" >> "$PROMPT"
-        echo "  cycle-1/recordings/verification.webm" >> "$PROMPT"
-        echo "  cycle-2/screenshots/homepage-after-fix.png" >> "$PROMPT"
-        echo "  cycle-2/recordings/verification.webm" >> "$PROMPT"
+        if [ "$VERIFICATION_TYPE" = "api" ]; then
+          # An API run has no screen to capture: its evidence is the calls.
+          echo "Directory structure:" >> "$PROMPT"
+          echo "  ${ARTIFACTS_DIR}/cycle-<N>/" >> "$PROMPT"
+          echo "Save each request you made and the response it got there, one file per call." >> "$PROMPT"
+        else
+          echo "Directory structure:" >> "$PROMPT"
+          echo "  ${ARTIFACTS_DIR}/cycle-<N>/screenshots/" >> "$PROMPT"
+          echo "  ${ARTIFACTS_DIR}/cycle-<N>/recordings/" >> "$PROMPT"
+          echo "Examples:" >> "$PROMPT"
+          echo "  cycle-1/screenshots/homepage-before-fix.png" >> "$PROMPT"
+          echo "  cycle-1/recordings/verification.webm" >> "$PROMPT"
+          echo "  cycle-2/screenshots/homepage-after-fix.png" >> "$PROMPT"
+          echo "  cycle-2/recordings/verification.webm" >> "$PROMPT"
+        fi
         echo "Use descriptive file names that reflect what is being verified." >> "$PROMPT"
 
         # Append user's custom prompt
@@ -1108,6 +1147,8 @@ runs:
         INPUT_APP_SECRET_HEADERS: ${{ inputs.app_secret_headers }}
         CLAIM: ${{ steps.plan.outputs.claim }}
         CLAIM_PROOF_PATH: ${{ steps.claim-proof.outputs.proof_path }}
+        # The CLI's target word, `web` or `api`, checked by the plan.
+        VERIFICATION_TYPE: ${{ steps.plan.outputs.verification_type }}
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         mkdir -p .ironbee/artifacts
@@ -1155,7 +1196,7 @@ runs:
         fi
 
         set +e
-        ironbee verify run web "${ARGS[@]}" > .ironbee/raw-output.txt
+        ironbee verify run "$VERIFICATION_TYPE" "${ARGS[@]}" > .ironbee/raw-output.txt
         EXIT_CODE=$?
         set -e
 
@@ -1262,7 +1303,7 @@ runs:
     # ── Fix what the platform found ────────────────────────────────────
     #
     # A second, fix-only agent. It does not verify: a verdict already exists,
-    # produced by a run with a browser and the application in front of it, and
+    # produced by a run with the application in front of it, and
     # asking this one to re-derive it from a text summary would get a worse
     # answer at full price. Local mode has no equivalent step — its agent
     # verifies and fixes inside one invocation.
@@ -1296,6 +1337,7 @@ runs:
         ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
         CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude_code_oauth_token }}
         IRONBEE_PROMPT_NONCE: ${{ github.run_id }}-${{ github.run_attempt }}
+        VERIFICATION_TYPE: ${{ steps.plan.outputs.verification_type }}
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         PROMPT_FILE=.ironbee/fix-prompt.txt
@@ -1391,6 +1433,7 @@ runs:
         # run (IRONBEE_API_KEY is already in this step's environment).
         IRONBEE_COLLECTOR_URL: ${{ steps.plan.outputs.collector_url }}
         USER_PROMPT: ${{ steps.command.outputs.prompt || inputs.verification_prompt }}
+        VERIFICATION_TYPE: ${{ steps.plan.outputs.verification_type }}
       run: |
         if [ -n "$API_URL_OVERRIDE" ]; then
           export IRONBEE_API_URL="$API_URL_OVERRIDE"
@@ -1473,7 +1516,7 @@ runs:
         fi
 
         set +e
-        PATH="$ACTION_PATH" ironbee verify run web "${ARGS[@]}" > .ironbee/raw-output.txt
+        PATH="$ACTION_PATH" ironbee verify run "$VERIFICATION_TYPE" "${ARGS[@]}" > .ironbee/raw-output.txt
         EXIT_CODE=$?
         set -e
 

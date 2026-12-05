@@ -1479,3 +1479,101 @@ test('claim: a claim is a tunnel target, so the deployed URL\'s probe never runs
   assert.equal(plan.claim, true);
   assert.equal(plan.target.kind, 'tunnel');
 });
+
+// ─── What is verified: a web application or an API ───────────────────────────
+
+const { resolveVerificationType } = require('../scripts/resolve-plan.js');
+
+test('type: web is the default, an empty value included, and the value is read without case', () => {
+  assert.equal(resolvePlan(input()).verificationType, 'web');
+  assert.equal(resolvePlan(input({ verificationType: '' })).verificationType, 'web');
+  assert.equal(resolvePlan(input({ verificationType: 'web' })).verificationType, 'web');
+  assert.equal(resolvePlan(input({ verificationType: ' API ' })).verificationType, 'api');
+  assert.deepEqual(resolveVerificationType(undefined), { type: 'web', error: null });
+});
+
+// An action input has no type: anything else is named, never read as web.
+test('type: an unknown value is refused, naming the input and the values it takes', () => {
+  for (const value of ['graphql', 'browser', 'web,api']) {
+    const plan = resolvePlan(input({ verificationType: value }));
+    assert.equal(plan.ok, false, value);
+    assert.ok(plan.errors.includes(`verification_type must be one of web, api (got '${value}')`), plan.errors.join(' | '));
+  }
+});
+
+// The CLI's options are the same for both targets, so nothing else moves.
+test('type: on the platform an API takes the same CLI arguments as a web application', () => {
+  for (const overrides of [
+    {},
+    { appUrl: '', appStartCommand: 'npm start', appPort: '3000', appWaitSeconds: '90' },
+    { headers: 'X-E2E: 1', project: 'shop', environment: 'staging', jobTimeoutMinutes: '20' },
+    { eventName: 'push', prNumber: '', sha: 'b'.repeat(40), parentSha: 'c'.repeat(40) },
+  ]) {
+    const web = resolvePlan(input(overrides));
+    const api = resolvePlan(input({ ...overrides, verificationType: 'api' }));
+    assert.equal(api.ok, true, api.errors.join(' '));
+    assert.equal(api.mode, 'platform');
+    assert.equal(api.verificationType, 'api');
+    assert.deepEqual(api.cliArgs, web.cliArgs, JSON.stringify(overrides));
+    assert.equal(api.needsApp, web.needsApp);
+  }
+});
+
+// The runner's engine verifies an API with the backend DevTools: it is not
+// refused, and a fix round is planned as for a web application.
+test('type: the local engine takes an API, fixing included', () => {
+  const plan = resolvePlan(input({ verificationMode: 'local', anthropicApiKey: 'sk-ant', verificationType: 'api' }));
+  assert.equal(plan.ok, true, plan.errors.join(' '));
+  assert.equal(plan.mode, 'local');
+  assert.equal(plan.verificationType, 'api');
+  assert.equal(plan.canFix, true);
+  assert.deepEqual(plan.cliArgs, []);
+});
+
+// A fork's claim of an API: the same claim, the word alone differs.
+test('type: a fork\'s claim of an API is the same claim', () => {
+  const web = resolvePlan(forkRun());
+  const api = resolvePlan(forkRun({ verificationType: 'api' }));
+  assert.equal(api.claim, true);
+  assert.equal(api.ok, true, api.errors.join(' '));
+  assert.equal(api.verificationType, 'api');
+  assert.deepEqual(api.cliArgs, web.cliArgs);
+  assert.deepEqual(api.cliArgs, ['--port', '3000', '--pr', '42', '--json']);
+});
+
+test('type: a skipped run resolves none, and complains about none', () => {
+  const plan = resolvePlan(input({ auto: 'false', eventName: 'push', verificationType: 'nonsense' }));
+  assert.equal(plan.skipped, true);
+  assert.equal(plan.verificationType, '');
+  assert.deepEqual(plan.errors, []);
+});
+
+test('type: the plan output carries it', () => {
+  const { spawnSync } = require('node:child_process');
+  const fsx = require('node:fs');
+  const pathx = require('node:path');
+  const output = pathx.join(fsx.mkdtempSync(pathx.join(require('node:os').tmpdir(), 'plan-')), 'output');
+  const run = (env) => {
+    fsx.writeFileSync(output, '');
+    const result = spawnSync('node', [pathx.join(__dirname, '..', 'scripts', 'resolve-plan.js')], {
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        GITHUB_OUTPUT: output,
+        EVENT_NAME: 'pull_request',
+        PR_NUMBER: '7',
+        INPUT_IRONBEE_API_KEY: 'ib-key',
+        INPUT_APP_URL: 'https://shop.example.com',
+        ...env,
+      },
+    });
+    return { result, written: fsx.readFileSync(output, 'utf8') };
+  };
+  assert.match(run({}).written, /^verification_type=web$/m);
+  const api = run({ INPUT_VERIFICATION_TYPE: 'api' });
+  assert.match(api.written, /^verification_type=api$/m);
+  assert.match(api.result.stdout, /^Verifying an API, by calling it$/m);
+  const refused = run({ INPUT_VERIFICATION_TYPE: 'soap' });
+  assert.equal(refused.result.status, 1);
+  assert.match(refused.result.stdout, /^::error::verification_type must be one of web, api \(got 'soap'\)$/m);
+});

@@ -1182,6 +1182,7 @@ function platformCall(env) {
     CLI_ARGS: '--port\n3000\n--pr\n7\n--json',
     USER_PROMPT: '',
     INPUT_APP_SECRET_HEADERS: 'X-Bypass: s3cret',
+    VERIFICATION_TYPE: 'web',
     ...env,
   });
   return fs.readFileSync(path.join(dir, '.ironbee', 'raw-output.txt'), 'utf8');
@@ -1671,4 +1672,172 @@ test("commit: the repository's own hooks run on the job's Node.js, and the actio
   }, fixPr.work, { ...fixPr.env, PATH: fixPr.jobPath, GITHUB_RUN_ID: '1' });
   // fix-paths.js, the pre-commit hook.
   assert.deepEqual(fixPr.calls(), ['action node', 'job node']);
+});
+
+// ─── What is verified: a web application or an API ───────────────────────────
+
+// The CLI's target word comes from the plan, which checked it, in both places
+// the CLI runs. A literal `web` left in either would verify an API in a browser.
+test('action.yml: both CLI calls take the target word from the plan', () => {
+  assert.doesNotMatch(ACTION, /verify run web\b/);
+  for (const name of ['Run platform verification', 'Re-verify after the fix']) {
+    assert.match(header(name), /\n\s+VERIFICATION_TYPE: \$\{\{ steps\.plan\.outputs\.verification_type \}\}\n/, name);
+    assert.match(step(name), /ironbee verify run "\$VERIFICATION_TYPE" "\$\{ARGS\[@\]\}"/, name);
+  }
+  assert.match(header('Resolve the verification plan'), /\n\s+INPUT_VERIFICATION_TYPE: \$\{\{ inputs\.verification_type \}\}\n/);
+  assert.equal(INPUTS.get('verification_type'), 'web');
+});
+
+test('platform run: the CLI gets the target word, and everything else as before', () => {
+  assert.match(platformCall({ CLAIM: 'false', VERIFICATION_TYPE: 'api' }),
+    /^argv=verify run api --port 3000 --pr 7 --json --secret-header X-Bypass: s3cret$/m);
+  assert.match(platformCall({ CLAIM: 'false', VERIFICATION_TYPE: 'web' }),
+    /^argv=verify run web --port 3000 --pr 7 --json --secret-header X-Bypass: s3cret$/m);
+});
+
+// A fork's claim of an API: the same word, the proof in the environment alone.
+test('platform run: a claim of an API passes the word, and the proof as before', () => {
+  const proofPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'proof-')), 'proof');
+  fs.writeFileSync(proofPath, 'cd'.repeat(32), { mode: 0o600 });
+  const claimed = platformCall({ CLAIM: 'true', CLAIM_PROOF_PATH: proofPath, VERIFICATION_TYPE: 'api' });
+  assert.match(claimed, /^argv=verify run api --port 3000 --pr 7 --json$/m);
+  assert.match(claimed, new RegExp(`^proof=${'cd'.repeat(32)}$`, 'm'));
+});
+
+test('re-verification: the CLI gets the same target word', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reverify-'));
+  fs.mkdirSync(path.join(dir, '.ironbee'));
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'ironbee-stub-'));
+  fs.writeFileSync(path.join(bin, 'ironbee'), '#!/usr/bin/env bash\nprintf \'argv=%s\\n\' "$*"\n', { mode: 0o755 });
+  runPiece('Re-verify after the fix', 'ARGS=()', 'EXIT_CODE=$?', { 'github.action_path': ROOT }, dir, {
+    ACTION_PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    CLI_ARGS: '--port\n3000\n--json',
+    INPUT_APP_SECRET_HEADERS: '',
+    USER_PROMPT: '',
+    VERIFICATION_TYPE: 'api',
+  });
+  assert.match(fs.readFileSync(path.join(dir, '.ironbee', 'raw-output.txt'), 'utf8'), /^argv=verify run api --port 3000 --json$/m);
+});
+
+// No browser for an API: its configuration keeps the browser DevTools off, so
+// nothing launches one, and the install and its cache are skipped.
+test('action.yml: the browser and its cache are installed for a web application alone', () => {
+  for (const name of ['Restore Playwright browser cache', 'Install Chromium and system dependencies']) {
+    assert.match(header(name), /\n\s+if: steps\.plan\.outputs\.mode == 'local' && steps\.plan\.outputs\.verification_type != 'api'\n/, name);
+  }
+  // The DevTools themselves serve the backend platform too.
+  assert.match(header('Install IronBee DevTools'), /\n\s+if: steps\.plan\.outputs\.mode == 'local'\n/);
+});
+
+/** The configuration the local engine writes, for `env`. */
+function localConfig(env) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'config-'));
+  runPiece('Configure IronBee', 'mkdir -p .ironbee/artifacts', null, {}, dir, {
+    BROWSER_DEVTOOLS_ENABLE: 'true',
+    BACKEND_DEVTOOLS_ENABLE: 'false',
+    NODE_DEVTOOLS_ENABLE: 'true',
+    PYTHON_DEVTOOLS_ENABLE: 'false',
+    TERMINAL_DEVTOOLS_ENABLE: 'false',
+    EXTRA_CONFIG: '',
+    IRONBEE_COLLECTOR_URL: '',
+    ...env,
+  });
+  return JSON.parse(fs.readFileSync(path.join(dir, '.ironbee', 'config.json'), 'utf8'));
+}
+
+test('local run: an API turns the backend DevTools on and the browser off, last of all', () => {
+  const web = localConfig({ VERIFICATION_TYPE: 'web' });
+  assert.deepEqual([web.browser.enable, web.backend.enable, web.node.enable], [true, false, true]);
+
+  const api = localConfig({ VERIFICATION_TYPE: 'api' });
+  assert.deepEqual([api.browser.enable, api.backend.enable, api.node.enable], [false, true, true]);
+
+  // A setting that turns the browser back on, or the backend off, loses: no
+  // browser is installed, and the backend is what calls the API.
+  const overridden = localConfig({
+    VERIFICATION_TYPE: 'api',
+    EXTRA_CONFIG: '{"browser":{"enable":true},"backend":{"enable":false,"additionalVerifyPatterns":["api/**"]}}',
+  });
+  assert.equal(overridden.browser.enable, false);
+  assert.equal(overridden.backend.enable, true);
+  assert.deepEqual(overridden.backend.additionalVerifyPatterns, ['api/**']);
+});
+
+/** The local prompt for `type`, on a pull request. */
+function localPrompt(type) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prompt-'));
+  const output = path.join(dir, 'output');
+  fs.writeFileSync(output, '');
+  runPiece('Build verification prompt', 'ARTIFACTS_DIR=', null, {
+    'github.event_name': 'pull_request',
+    'github.sha': 'a'.repeat(40),
+    'inputs.app_install_command': '',
+    'inputs.app_build_command': '',
+    'inputs.app_start_command': 'npm start',
+    'inputs.app_url': '',
+    'steps.plan.outputs.verbose': 'false',
+  }, dir, {
+    GITHUB_OUTPUT: output,
+    PR_NUMBER: '7',
+    PR_TITLE: 'a change',
+    PR_BASE_REF: 'main',
+    CAN_FIX: 'false',
+    APP_PORT: '3000',
+    USER_PROMPT: '',
+    DIFF_BASE: '',
+    VERIFICATION_TYPE: type,
+  });
+  return fs.readFileSync(output, 'utf8');
+}
+
+test('local run: an API\'s prompt says it is verified by calling it, and asks for no screenshots', () => {
+  const api = localPrompt('api');
+  assert.match(api, /## What is verified\nThe application is an API\. Verify it by calling it/);
+  assert.match(api, /Save each request you made and the response it got there, one file per call\./);
+  assert.doesNotMatch(api, /screenshots|recordings/);
+
+  const web = localPrompt('web');
+  assert.doesNotMatch(web, /What is verified|is an API/);
+  assert.match(web, /cycle-<N>\/screenshots\/\n.*cycle-<N>\/recordings\/\nExamples:/);
+});
+
+/** The reachability check of a deployed URL answering `status`, for `type`. */
+function probeAnswering(status, type) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'curl-stub-'));
+  fs.writeFileSync(path.join(bin, 'curl'), `#!/usr/bin/env bash\ncat >/dev/null\nprintf "${status} "\n`, { mode: 0o755 });
+  return spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', (() => {
+    const body = step('Check the deployment is reachable');
+    const script = body.slice(body.indexOf('HEADER_LINES=""'));
+    return script.replace(/\$\{\{ ([^}]+?) \}\}/g, (match, expression) => ({
+      'steps.plan.outputs.mode': 'platform',
+      'github.action_path': ROOT,
+    })[expression]);
+  })()], {
+    cwd: bin,
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, APP_URL: 'https://api.example.com', CLAIM: 'false', VERIFICATION_TYPE: type },
+  });
+}
+
+// An API answering 401 without credentials is the API answering, not a login
+// page standing in front of it: said, and the run goes on.
+test('reachability: an API that refuses a call without credentials is a warning, a web application\'s a refusal', () => {
+  for (const status of ['401', '403']) {
+    const api = probeAnswering(status, 'api');
+    assert.equal(api.status, 0, status);
+    assert.match(api.stdout, new RegExp(`^::warning::https://api\\.example\\.com answers ${status}\\. If the API needs credentials`, 'm'));
+    assert.doesNotMatch(api.stdout, /::error::|deployment protection/);
+
+    const web = probeAnswering(status, 'web');
+    assert.equal(web.status, 1, status);
+    assert.match(web.stdout, /^::error::https:\/\/api\.example\.com answers \d+ — it is behind deployment protection\.$/m);
+  }
+  assert.match(probeAnswering('200', 'api').stdout, /^https:\/\/api\.example\.com answers 200$/m);
+});
+
+test('action.yml: the fix round\'s prompt knows what was verified', () => {
+  assert.match(header('Fix the reported issues'), /\n\s+VERIFICATION_TYPE: \$\{\{ steps\.plan\.outputs\.verification_type \}\}\n/);
+  assert.match(header('Configure IronBee'), /\n\s+VERIFICATION_TYPE: \$\{\{ steps\.plan\.outputs\.verification_type \}\}\n/);
+  assert.match(header('Build verification prompt'), /\n\s+VERIFICATION_TYPE: \$\{\{ steps\.plan\.outputs\.verification_type \}\}\n/);
+  assert.match(header('Check the deployment is reachable'), /\n\s+VERIFICATION_TYPE: \$\{\{ steps\.plan\.outputs\.verification_type \}\}\n/);
 });
