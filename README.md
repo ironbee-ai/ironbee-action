@@ -61,8 +61,9 @@ runner, and both run in either mode.
   warning, not a refusal: an API that needs credentials says so, where a web
   application would be showing a login page. On the platform, give the run the
   credentials in `app_secret_headers`, or say in `verification_prompt` how to
-  obtain them. On this runner the headers do nothing, so say it in
-  `verification_prompt`.
+  obtain them. The request carries the headers you gave, so a 401 or 403 that
+  answers them says to check that their credentials are valid for the API. On
+  this runner the headers do nothing, so say it in `verification_prompt`.
 
 ## What a run does
 

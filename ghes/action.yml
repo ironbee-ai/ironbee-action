@@ -646,10 +646,13 @@ runs:
 
         # An API commonly refuses a call without credentials: that is the API
         # answering, not a login page standing in front of it.
-        # The headers reach the platform's run alone; the local agent has only
-        # its prompt.
+        # The advice follows what was sent: headers this request carried were
+        # refused already, and only the platform's run sends them at all. The
+        # local agent has its prompt alone.
         if [ "$VERIFICATION_TYPE" = "api" ] && { [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ]; }; then
-          if [ "${{ steps.plan.outputs.mode }}" = "platform" ]; then
+          if [ -n "$HEADER_LINES" ]; then
+            echo "::warning::$APP_URL answers $STATUS with the headers given. Check that the credentials in them are valid for this API, or say in verification_prompt how to obtain them."
+          elif [ "${{ steps.plan.outputs.mode }}" = "platform" ]; then
             echo "::warning::$APP_URL answers $STATUS. If the API needs credentials, give the platform them in app_secret_headers, or say in verification_prompt how to obtain them."
           else
             echo "::warning::$APP_URL answers $STATUS. If the API needs credentials, say in verification_prompt how the agent obtains them."

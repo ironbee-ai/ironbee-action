@@ -1801,8 +1801,8 @@ test('local run: an API\'s prompt says it is verified by calling it, and asks fo
   assert.match(web, /cycle-<N>\/screenshots\/\n.*cycle-<N>\/recordings\/\nExamples:/);
 });
 
-/** The reachability check of a deployed URL answering `status`, for `type`, under `mode`. */
-function probeAnswering(status, type, mode = 'platform') {
+/** The reachability check of a deployed URL answering `status`, for `type`, under `mode`, with `env`. */
+function probeAnswering(status, type, mode = 'platform', env = {}) {
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'curl-stub-'));
   fs.writeFileSync(path.join(bin, 'curl'), `#!/usr/bin/env bash\ncat >/dev/null\nprintf "${status} "\n`, { mode: 0o755 });
   return spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', (() => {
@@ -1815,7 +1815,16 @@ function probeAnswering(status, type, mode = 'platform') {
   })()], {
     cwd: bin,
     encoding: 'utf8',
-    env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, APP_URL: 'https://api.example.com', CLAIM: 'false', VERIFICATION_TYPE: type },
+    env: {
+      ...process.env,
+      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+      APP_URL: 'https://api.example.com',
+      CLAIM: 'false',
+      VERIFICATION_TYPE: type,
+      INPUT_APP_HEADERS: '',
+      INPUT_APP_SECRET_HEADERS: '',
+      ...env,
+    },
   });
 }
 
@@ -1846,6 +1855,27 @@ test('reachability: an API\'s credentials advice follows the engine', () => {
   assert.equal(local.status, 0);
   assert.match(local.stdout, /^::warning::https:\/\/api\.example\.com answers 403\. If the API needs credentials, say in verification_prompt how the agent obtains them\.$/m);
   assert.doesNotMatch(local.stdout, /app_secret_headers|app_headers|platform/);
+});
+
+// Headers the request carried were refused already, so pointing at them again
+// is no advice. Decided by what was sent: only the platform's check sends them.
+test('reachability: an API that refuses the headers given is told to check them', () => {
+  const carried = 'with the headers given. Check that the credentials in them are valid for this API, or say in verification_prompt how to obtain them.';
+  for (const headers of [{ INPUT_APP_SECRET_HEADERS: 'Authorization: Bearer expired' }, { INPUT_APP_HEADERS: 'X-Api-Key: wrong' }]) {
+    const sent = probeAnswering('401', 'api', 'platform', headers);
+    assert.equal(sent.status, 0);
+    assert.ok(sent.stdout.includes(`::warning::https://api.example.com answers 401 ${carried}\n`), sent.stdout);
+    assert.doesNotMatch(sent.stdout, /give the platform them in app_secret_headers/);
+  }
+
+  // None configured: the platform's advice as before.
+  assert.match(probeAnswering('403', 'api', 'platform').stdout,
+    /^::warning::https:\/\/api\.example\.com answers 403\. If the API needs credentials, give the platform them in app_secret_headers, or say in verification_prompt how to obtain them\.$/m);
+
+  // Configured, but the local engine's check sends none: the local advice.
+  const local = probeAnswering('401', 'api', 'local', { INPUT_APP_SECRET_HEADERS: 'Authorization: Bearer x' });
+  assert.match(local.stdout, /^::warning::https:\/\/api\.example\.com answers 401\. If the API needs credentials, say in verification_prompt how the agent obtains them\.$/m);
+  assert.doesNotMatch(local.stdout, /with the headers given/);
 });
 
 test('action.yml: the fix round\'s prompt knows what was verified', () => {
