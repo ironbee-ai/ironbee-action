@@ -2000,17 +2000,70 @@ test('outcome: a fix lands only when the verification after it passed, on either
   }
 });
 
-test('action.yml: the gate knows whether a fix was applied', () => {
+/** What `FIX_APPLIED` evaluates to for `values`. */
+function fixApplied(values) {
   const gate = STEPS[STEPS.length - 1];
-  assert.match(gate.header, /\n\s+FIX_APPLIED: \$\{\{ \(steps\.platform-fix\.outputs\.fixed == 'true' \|\| steps\.claude-verify\.outputs\.fixed == 'true'\) && 'true' \|\| 'false' \}\}/);
   const expression = gate.header.match(/FIX_APPLIED: \$\{\{ (.*) \}\}/)[1];
-  const answer = (values) => {
-    // `x && 'true' || 'false'` is the language's conditional: a truthy test gives 'true'.
-    const test = expression.replace(/ && 'true' \|\| 'false'$/, '');
-    return evaluate(test, values) ? 'true' : 'false';
+  // `x && 'true' || 'false'` is the language's conditional: a truthy test gives 'true'.
+  assert.match(expression, / && 'true' \|\| 'false'$/);
+  return evaluate(expression.replace(/ && 'true' \|\| 'false'$/, ''), values) ? 'true' : 'false';
+}
+
+test('action.yml: the gate knows whether a fix was applied, counted where fixing is on', () => {
+  const gate = STEPS[STEPS.length - 1];
+  assert.match(gate.header, /\n\s+FIX_APPLIED: \$\{\{ steps\.plan\.outputs\.can_fix == 'true' && \(steps\.platform-fix\.outputs\.fixed == 'true' \|\| steps\.claude-verify\.outputs\.fixed == 'true'\) && 'true' \|\| 'false' \}\}/);
+  assert.equal(fixApplied({ 'steps.plan.outputs.can_fix': 'true', 'steps.platform-fix.outputs.fixed': 'true' }), 'true');
+  assert.equal(fixApplied({ 'steps.plan.outputs.can_fix': 'true', 'steps.claude-verify.outputs.fixed': 'true' }), 'true');
+  assert.equal(fixApplied({ 'steps.plan.outputs.can_fix': 'true' }), 'false');
+  // Verify only: files the local agent changed are no fix, and nothing is kept.
+  assert.equal(fixApplied({ 'steps.plan.outputs.can_fix': 'false', 'steps.claude-verify.outputs.fixed': 'true' }), 'false');
+  assert.equal(fixApplied({}), 'false');
+});
+
+// The gate and the outcome steps must count the same fixes: one the steps would
+// keep, had its verification passed, is one the gate counts, and no other.
+test('action.yml: FIX_APPLIED and the outcome steps\' guard agree on what a fix is', () => {
+  for (const [name, event] of [['Commit the fixes to the pull request branch', 'pull_request'], ['Create fix PR', 'push']]) {
+    const condition = conditionOf(name);
+    for (const canFix of ['true', 'false']) {
+      for (const platformFixed of ['true', 'false']) {
+        for (const localFixed of ['true', 'false']) {
+          const values = {
+            'steps.plan.outputs.mode': 'platform',
+            'github.event_name': event,
+            'github.event.pull_request.head.repo.full_name': 'acme/shop',
+            'github.event.pull_request.base.repo.full_name': 'acme/shop',
+            'steps.plan.outputs.needs_app': 'true',
+            // Passed, so the steps' keep clause turns on the fix alone.
+            'steps.job-reverified.outputs.verdict': 'pass',
+            'steps.verdict.outputs.status': 'pass',
+            'steps.plan.outputs.can_fix': canFix,
+            'steps.platform-fix.outputs.fixed': platformFixed,
+            'steps.claude-verify.outputs.fixed': localFixed,
+          };
+          assert.equal(fixApplied(values), String(evaluate(condition, values)), `${name} ${canFix}/${platformFixed}/${localFixed}`);
+        }
+      }
+    }
+  }
+});
+
+// Verify only, and the local agent's files changed: its final not_applicable is
+// green, and nothing lands.
+test('outcome: with fixing off a local not_applicable is green and keeps nothing', () => {
+  const values = {
+    'steps.plan.outputs.mode': 'local',
+    'github.event_name': 'pull_request',
+    'github.event.pull_request.head.repo.full_name': 'acme/shop',
+    'github.event.pull_request.base.repo.full_name': 'acme/shop',
+    'steps.plan.outputs.can_fix': 'false',
+    'steps.claude-verify.outputs.fixed': 'true',
+    'steps.verdict.outputs.status': 'not_applicable',
   };
-  assert.equal(answer({ 'steps.platform-fix.outputs.fixed': 'true' }), 'true');
-  assert.equal(answer({ 'steps.claude-verify.outputs.fixed': 'true' }), 'true');
-  assert.equal(answer({ 'steps.platform-fix.outputs.fixed': 'false' }), 'false');
-  assert.equal(answer({}), 'false');
+  assert.equal(fixApplied(values), 'false');
+  const { gateDecision } = require('../scripts/gate.js');
+  assert.deepEqual(gateDecision({ mode: 'local', localVerdict: 'not_applicable', fixApplied: fixApplied(values) }), { ok: true, message: null });
+  for (const name of ['Commit the fixes to the pull request branch', 'Create fix PR']) {
+    assert.equal(evaluate(conditionOf(name), { ...values, 'github.event_name': name === 'Create fix PR' ? 'push' : 'pull_request' }), false, name);
+  }
 });

@@ -16,7 +16,7 @@
 
 'use strict';
 
-/** Verdicts that let a run through. */
+/** Verdicts that let a run through: `not_applicable` only in a run that applied no fix. */
 const PASSING_VERDICTS = ['pass', 'not_applicable'];
 
 /** Said whenever a platform run passes on `not_applicable`, so a green job that verified nothing is not silent. */
@@ -30,9 +30,11 @@ const NOT_APPLICABLE_NOTICE = 'IronBee verified nothing in this run: the verdict
 const UNVERIFIED_FIX_MESSAGE = 'a fix was applied, and the verification after it verified nothing (not_applicable): the fix is unverified';
 
 /**
- * `not_applicable` is a green light, not a missing one: the run looked and found
- * nothing its harness could verify, which is an answer. `unknown` is the absence
- * of an answer and fails, as does a verdict that never arrived.
+ * `not_applicable` is a green light, not a missing one, in a run that applied no
+ * fix: the run looked and found nothing its harness could verify, which is an
+ * answer. After a fix it fails (see {@link gateDecision}), since the fix went
+ * unverified. `unknown` is the absence of an answer and fails, as does a
+ * verdict that never arrived.
  */
 function isPassingVerdict(verdict) {
   return PASSING_VERDICTS.includes(String(verdict == null ? '' : verdict).trim());

@@ -2015,8 +2015,9 @@ runs:
         PLATFORM_VERDICT: ${{ steps.job-reverified.outputs.verdict || steps.job.outputs.verdict }}
         LOCAL_VERDICT: ${{ steps.verdict.outputs.status }}
         CLAIM_REFUSAL: ${{ steps.job.outputs.claim_refusal }}
-        # A not_applicable after a fix leaves the fix unverified, so it fails.
-        FIX_APPLIED: ${{ (steps.platform-fix.outputs.fixed == 'true' || steps.claude-verify.outputs.fixed == 'true') && 'true' || 'false' }}
+        # A not_applicable after a fix leaves the fix unverified, so it fails. A
+        # fix counts as the outcome steps count it: only where fixing is on.
+        FIX_APPLIED: ${{ steps.plan.outputs.can_fix == 'true' && (steps.platform-fix.outputs.fixed == 'true' || steps.claude-verify.outputs.fixed == 'true') && 'true' || 'false' }}
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         node "${{ github.action_path }}/../scripts/gate.js"
