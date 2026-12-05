@@ -81,9 +81,13 @@ test('check: fails on a drifted copy and on a missing one, and the build writes 
 
 // ─── What the copy holds ─────────────────────────────────────────────────────
 
-test('ghes/action.yml: both uploads on v3.2.2, on the server alone, and no v4 upload', () => {
+// The proof's upload is carried over like the others, and never runs there: the
+// plan offers a fork's claim on github.com alone.
+test('ghes/action.yml: every upload on v3.2.2, on the server alone, and no v4 upload', () => {
   const uploads = steps(GHES).filter((s) => /\n\s+uses: actions\/upload-artifact@/.test(s.header));
-  assert.deepEqual(uploads.map((s) => s.name), ['Upload verification evidence', 'Upload the application log']);
+  assert.deepEqual(uploads.map((s) => s.name), [
+    'Upload the run\'s proof', 'Upload verification evidence', 'Upload the application log',
+  ]);
   for (const s of uploads) {
     assert.match(s.header, /\n\s+uses: actions\/upload-artifact@v3\.2\.2\n/, s.name);
     assert.ok(s.header.match(/\n\s+if: (.*)\n/)[1].endsWith(ON_SERVER), s.name);
@@ -106,7 +110,7 @@ test('ghes/action.yml: every script it names resolves from ghes/', () => {
   const named = [...GHES.matchAll(/\$\{\{ github\.action_path \}\}\/([^"\s]+)/g)].map((match) => match[1]);
   assert.ok(named.length > 20, `only ${String(named.length)} script paths found`);
   for (const relative of new Set(named)) {
-    assert.match(relative, /^\.\.\/scripts\/[a-z-]+\.js$/, relative);
+    assert.match(relative, /^\.\.\/scripts\/[a-z-]+\.(js|sh)$/, relative);
     assert.ok(fs.existsSync(path.join(ROOT, 'ghes', relative)), relative);
   }
   assert.equal(GHES.split('github.action_path').length - 1, named.length);
@@ -120,8 +124,8 @@ test('action.yml: every script it names resolves from the root', () => {
   }
 });
 
-// Line for line against action.yml: the name, the description, the two uploads'
-// `uses:` and `if:`, and the script paths. Nothing else.
+// Line for line against action.yml: the name, the description, the three
+// uploads' `uses:` and `if:`, and the script paths. Nothing else.
 test('ghes/action.yml: differs from action.yml in nothing else', () => {
   const main = ACTION.split('\n');
   const ghes = body(GHES);
@@ -151,7 +155,7 @@ test('ghes/action.yml: differs from action.yml in nothing else', () => {
     }
   });
   assert.deepEqual(other, []);
-  assert.deepEqual({ ...kinds, path: kinds.path > 20 }, { name: 1, description: 1, uses: 2, if: 2, path: true });
+  assert.deepEqual({ ...kinds, path: kinds.path > 20 }, { name: 1, description: 1, uses: 3, if: 3, path: true });
 });
 
 // ─── The generator, on a small action ────────────────────────────────────────

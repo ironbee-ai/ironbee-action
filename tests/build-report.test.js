@@ -368,3 +368,82 @@ test('fix cycle: the command line answers true or false', () => {
 test('fix off: the note alone is the line the report carries', () => {
   assert.equal(runReport(['--fix-off-note']).trim(), FIX_OFF_NOTE);
 });
+
+// ─── A fork's refused claim ──────────────────────────────────────────────────
+
+const { claimRefusalWords } = require('../scripts/read-job.js');
+
+// Nothing went wrong and nothing was verified: a neutral note in the refusal's
+// own words, with no badge, no failure banner and no job.
+test('claim refusal: each code renders a neutral note in its own words', () => {
+  for (const code of ['not_enabled', 'limit_reached', 'unavailable', 'stale_run']) {
+    const report = buildPlatformReport(null, {
+      ...OPTIONS,
+      failureCode: code.toUpperCase(),
+      failureMessage: 'the API\'s own message',
+      claimRefusal: code,
+    });
+    assert.match(report, /IronBee Verification Report/, code);
+    assert.ok(report.includes(`> ℹ️ **Not verified.** ${claimRefusalWords(code)}`), code);
+    assert.equal(report.includes('⚠️'), false, code);
+    assert.equal(report.includes('UNKNOWN'), false, code);
+    assert.equal(report.includes('No verification ran'), false, code);
+    assert.equal(report.includes('the API\'s own message'), false, code);
+    assert.equal(report.includes('Job `'), false, code);
+  }
+});
+
+test('claim refusal: an empty or unknown one leaves the failure report as it was', () => {
+  for (const claimRefusal of ['', 'run_not_verified']) {
+    const report = buildPlatformReport(null, { ...OPTIONS, failureCode: 'RUN_NOT_VERIFIED', failureMessage: 'not this run', claimRefusal });
+    assert.match(report, /No verification ran/, claimRefusal);
+    assert.match(report, /RUN_NOT_VERIFIED/, claimRefusal);
+    assert.equal(report.includes('Not verified.'), false, claimRefusal);
+  }
+});
+
+test('claim refusal: a job is reported as a job, whatever the flag says', () => {
+  const report = buildPlatformReport(job({ result: { status: 'fail', issues: ['broken'] } }), { ...OPTIONS, claimRefusal: 'stale_run' });
+  assert.match(report, /❌ \*\*FAIL\*\*/);
+  assert.equal(report.includes('Not verified.'), false);
+});
+
+test('claim refusal: the command line takes it, empty included', () => {
+  const refused = runReport(['--job', '/nonexistent/job.json', '--version', '1.2.3', '--claim-refusal', 'not_enabled']);
+  assert.ok(refused.includes(claimRefusalWords('not_enabled')));
+  const none = runReport(['--job', '/nonexistent/job.json', '--version', '1.2.3', '--claim-refusal', '', '--failure-code', 'X']);
+  assert.match(none, /No verification ran/);
+});
+
+// A claimed job that ended for the account's own reasons has a body and no
+// result: the same neutral note, and the job's error is not shown.
+test('claim refusal: a job with no result renders the note, and without the flag the banner as before', () => {
+  const ended = job({ status: 'failed', error: { type: 'unavailable', message: null } });
+  const report = buildPlatformReport(ended, { ...OPTIONS, claimRefusal: 'unavailable' });
+  assert.ok(report.includes(`> ℹ️ **Not verified.** ${claimRefusalWords('unavailable')}`));
+  assert.equal(report.includes('No verdict'), false);
+  assert.equal(report.includes('⚠️'), false);
+
+  const unflagged = buildPlatformReport(ended, OPTIONS);
+  assert.match(unflagged, /No verdict/);
+  assert.match(unflagged, /`unavailable`/);
+  assert.equal(unflagged.includes('Not verified.'), false);
+});
+
+// A refusal read from a job that exists keeps what every report of a job
+// carries: its console link and its id. One with no job has neither.
+test('claim refusal: a job\'s note keeps its link and id, a refusal with no job has neither', () => {
+  const ended = job({ status: 'failed', error: { type: 'unavailable', message: null } });
+  const report = buildPlatformReport(ended, { ...OPTIONS, claimRefusal: 'unavailable' });
+  assert.match(report, /🔗 \*\*\[View session in IronBee Console\]\(https:\/\/console\.ironbee\.dev\/sessions\/sess-1\)\*\*/);
+  assert.match(report, /Job `job-1` · /);
+  assert.ok(report.indexOf('View session') < report.indexOf('Not verified.'));
+
+  const linked = buildPlatformReport(ended, { ...OPTIONS, claimRefusal: 'unavailable', jobUrl: 'https://console.example/sessions/x' });
+  assert.match(linked, /\(https:\/\/console\.example\/sessions\/x\)/);
+
+  const noJob = buildPlatformReport(null, { ...OPTIONS, claimRefusal: 'not_enabled', jobUrl: 'https://console.example/sessions/x' });
+  assert.equal(noJob.includes('View session'), false);
+  assert.equal(noJob.includes('Job `'), false);
+  assert.match(noJob, /Not verified\./);
+});

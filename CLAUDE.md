@@ -14,6 +14,10 @@ Everything after the verdict is shared: the fix round, the commit, the PR, the r
 
 Platform mode skips every local-only setup step (Chromium, DevTools, MCP, `ironbee install`), which is most of the runner time.
 
+## A pull request from a fork
+
+Its `pull_request` run holds no secret, so the plan's `claim` output is `true` when that run has no `ironbee_api_key`, is on github.com, has a tunnel target and an `app_start_command`, and `verification_mode` is `auto` or `platform`. Then the mode is platform, two steps make a masked proof (`claim-proof.js`) and upload the artifact its SHA-256 names (a `uses:` step, since a composite's `run:` step has no runtime token), and the CLI gets the proof as `IRONBEE_CLAIM_PROOF` in its environment, never in argv. The proof is kept from everyone outside the run. Code inside it, the pull request's own included, can read it, and can claim only that run's job with it. A claimed run sends no header anywhere (the steps pass `--claim=$CLAIM` to `resolve-plan.js`'s header entry points), posts no comment and runs no fix round. `read-job.js` turns the four refusals that are the maintainer's settings or the platform's state (`NOT_ENABLED`, `LIMIT_REACHED`, `UNAVAILABLE`, `STALE_RUN`) into `claim_refusal` and a notice, and the gate lets those through. Every other fork run, a comment run included, is refused by the plan with what is missing.
+
 ## The application's own telemetry
 
 `app_start_command` and `app_restart_command` run with `IRONBEE_COLLECTOR_URL` (the
@@ -49,15 +53,21 @@ action.yml                # Composite action definition — steps only
 ghes/action.yml           # GitHub Enterprise Server entry point, generated from
                           #   action.yml by scripts/build-ghes-action.js
 scripts/
-  resolve-plan.js         # mode, target, port, repo binding, CLI flags, budget floor
+  resolve-plan.js         # mode, target, port, repo binding, CLI flags, budget floor,
+                          #   and whether a fork's run claims
   github-host.js          # the host of the server URL and its flavor (github_com /
                           #   ghe_com / ghes), for `gh` and the artifact steps
+  claim-proof.js          # a fork's claim: the masked proof, and the artifact its hash names
   read-job.js             # `ironbee verify --json` output -> verdict / job_id / job_url /
-                          #   failure_code / platform_publishes
+                          #   failure_code / platform_publishes / claim_refusal
   build-report.js         # report markdown, from artifacts (local) or a job body (platform)
   build-fix-prompt.js     # fix-only prompt built from a failing verdict
   fix-paths.js            # the paths a fix touched: a tree snapshot before it, the diff
                           #   after it, and the staging of those paths alone
+  find-node.sh            # the Node.js the action runs on: the job's own when 22.16.0
+                          #   or newer, the tool cache's, or nodejs.org's 22, checked, and
+                          #   the prefix its tools install into. Shell, because the job
+                          #   may have no Node.js to run a script on
   build-ghes-action.js    # writes ghes/action.yml from action.yml; --check fails on drift
 tests/
   *.test.js               # node --test, no dependencies
@@ -164,6 +174,9 @@ copied into `fallback`.
 - IronBee API key never written to `.ironbee/config.json`; provided as `IRONBEE_API_KEY` env on the `ironbee install` and `claude` steps so hooks and MCP subprocesses inherit it
 - No heredocs in action.yml — all content written via echo/printf to avoid YAML parsing issues
 - Trigger-aware: adapts prompt and fix behavior based on event type
+- The action's Node.js never goes on the job's `PATH`: no `actions/setup-node`, nothing written to `GITHUB_PATH`. `Find the Node.js the action runs on` outputs `path`, what the action's own steps put first (the prefix its tools install into, then its Node.js unless the job's own is used), and `tools`, that prefix. Every `npm install -g` takes `--prefix "$ACTION_TOOLS"`, and nothing sets npm's prefix for anyone else. A step that runs `node`, `npm`, `npx`, `ironbee` or `claude` carries `ACTION_BIN: ${{ steps.node.outputs.path }}` and starts with `export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"`. A step that also runs the application's commands, or git commands whose hooks are the repository's (the commit and the push), leaves its `PATH` the job's and names the action's on its own calls alone, as `PATH="$ACTION_PATH" …`. `tests/action-inputs.test.js` fails on a call with neither
+- The history comes without file contents on GitHub-hosted runners only (`RUNNER_ENVIRONMENT`): git keeps the filter in the repository's config, and a self-hosted runner keeps its checkout. A filtered fetch that fails while the checkout is still shallow puts that config back as it was, so the plain fetch after it is not filtered too. One that brought the history and failed after it, on a ref, keeps the filter, without which the missing contents could never be fetched
+- A commit is looked up with `git rev-list -n 1 --missing=print`, never `cat-file -e`: in a history without file contents that asks origin for a commit it lacks, and a server that serves any commit by id hands back one a force-push left behind
 - **NEVER update the `v1` tag** — it is published on GitHub Marketplace and used by external users. Use `v0` tag for development and testing
 - The action performs the commit and the push; the agent only edits files
 - The last step in `action.yml` is the gate that exits with the verification's result. Nothing may be added after it

@@ -69,3 +69,34 @@ test('gate: local mode passes only on a verdict, never on silence', () => {
   assert.equal(silent.ok, false);
   assert.match(silent.message, /verdict: none/);
 });
+
+// ─── A fork's claim ──────────────────────────────────────────────────────────
+//
+// A claim refused over the maintainer's settings or the platform's state ends
+// green: the CLI exited non-zero with no verdict, and the reader set the
+// refusal. Everything else about a claimed run is gated as any other.
+
+test('gate: a refused claim passes, though the command failed and no verdict came', () => {
+  for (const claimRefusal of ['not_enabled', 'limit_reached', 'unavailable', 'stale_run']) {
+    assert.deepEqual(
+      gateDecision({ mode: 'platform', platformExitCode: '1', platformVerdict: 'unknown', claimRefusal }),
+      { ok: true, message: null },
+      claimRefusal,
+    );
+  }
+});
+
+test('gate: a claimed run\'s fail verdict fails, as any run\'s does', () => {
+  const decision = gateDecision({ mode: 'platform', platformExitCode: '1', platformVerdict: 'fail', claimRefusal: '' });
+  assert.equal(decision.ok, false);
+  assert.match(decision.message, /exit 1/);
+});
+
+// The reader leaves the refusal empty for a run it could not prove, so the
+// command's failure stands.
+test('gate: a claim the run could not prove fails', () => {
+  for (const claimRefusal of ['', undefined, '  ']) {
+    const decision = gateDecision({ mode: 'platform', platformExitCode: '1', platformVerdict: 'unknown', claimRefusal });
+    assert.equal(decision.ok, false, String(claimRefusal));
+  }
+});
