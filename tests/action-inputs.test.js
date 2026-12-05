@@ -177,8 +177,9 @@ test('action.yml: neither outcome path ships a fix the re-verification rejected'
     assert.notEqual(start, -1, `${step} not found`);
     const condition = ACTION.slice(start, ACTION.indexOf('shell:', start));
 
-    assert.match(condition, /job-reverified\.outputs\.verdict != 'fail'/, step);
-    assert.match(condition, /verdict\.outputs\.status != 'fail'/, step);
+    assert.match(condition, /steps\.job-reverified\.outputs\.verdict == 'pass'/, step);
+    assert.match(condition, /steps\.verdict\.outputs\.status == 'pass'/, step);
+    assert.doesNotMatch(condition, /!= 'fail'/, step);
   }
 });
 
@@ -405,7 +406,7 @@ test('action.yml: neither outcome path stages anything but what the fix touched'
   for (const name of ['Commit the fixes to the pull request branch', 'Create fix PR']) {
     assert.match(
       header(name),
-      /\(steps\.platform-fix\.outputs\.fixed == 'true' \|\| steps\.claude-verify\.outputs\.fixed == 'true'\)/,
+      /\(\(steps\.platform-fix\.outputs\.fixed == 'true' && [^\n]+\) \|\|\n\s+\(steps\.claude-verify\.outputs\.fixed == 'true' && [^\n]+\)\)/,
       name,
     );
     const body = step(name);
@@ -1890,4 +1891,126 @@ test('action.yml: the fix round\'s prompt knows what was verified', () => {
   assert.match(header('Configure IronBee'), /\n\s+VERIFICATION_TYPE: \$\{\{ steps\.plan\.outputs\.verification_type \}\}\n/);
   assert.match(header('Build verification prompt'), /\n\s+VERIFICATION_TYPE: \$\{\{ steps\.plan\.outputs\.verification_type \}\}\n/);
   assert.match(header('Check the deployment is reachable'), /\n\s+VERIFICATION_TYPE: \$\{\{ steps\.plan\.outputs\.verification_type \}\}\n/);
+});
+
+// ─── A fix is kept only when the verification after it passed ────────────────
+
+/**
+ * Evaluates the subset of the expression language the outcome steps' `if:`
+ * use: `always()`, `==`, `!=`, `&&`, `||`, parentheses, single-quoted strings
+ * and context paths. A path `values` does not name is the empty string.
+ */
+function evaluate(expression, values) {
+  const tokens = expression.match(/always\(\)|'(?:[^']|'')*'|&&|\|\||==|!=|\(|\)|[A-Za-z_][\w.-]*/g);
+  let at = 0;
+  const peek = () => tokens[at];
+  const take = () => tokens[at++];
+  const operand = () => {
+    const token = take();
+    if (token === 'always()') {
+      return true;
+    }
+    if (token === '(') {
+      const value = or();
+      assert.equal(take(), ')');
+      return value;
+    }
+    if (token.startsWith("'")) {
+      return token.slice(1, -1).replace(/''/g, "'");
+    }
+    return Object.prototype.hasOwnProperty.call(values, token) ? values[token] : '';
+  };
+  const comparison = () => {
+    const left = operand();
+    if (peek() === '==' || peek() === '!=') {
+      const operator = take();
+      const right = operand();
+      // The language compares strings without case.
+      const equal = String(left).toLowerCase() === String(right).toLowerCase();
+      return operator === '==' ? equal : !equal;
+    }
+    return left;
+  };
+  const and = () => {
+    let value = comparison();
+    while (peek() === '&&') {
+      take();
+      const right = comparison();
+      value = Boolean(value) && Boolean(right);
+    }
+    return value;
+  };
+  function or() {
+    let value = and();
+    while (peek() === '||') {
+      take();
+      const right = and();
+      value = Boolean(value) || Boolean(right);
+    }
+    return value;
+  }
+  const result = or();
+  assert.equal(at, tokens.length, `unparsed: ${tokens.slice(at).join(' ')}`);
+  return Boolean(result);
+}
+
+/** A step's `if:` (a folded block), as one expression. */
+function conditionOf(name) {
+  const text = header(name);
+  return text.slice(text.indexOf('if: >-') + 'if: >-'.length, text.indexOf('\n      shell:')).replace(/\s+/g, ' ').trim();
+}
+
+test('evaluator: reads the expressions it is used on', () => {
+  assert.equal(evaluate("always() && a == 'x' && (b != '' || c == 'y')", { a: 'x', c: 'y' }), true);
+  assert.equal(evaluate("a == 'x' && b == 'y' || c == 'z'", { c: 'z' }), true);
+  assert.equal(evaluate("a == 'x' && (b == 'y' || c == 'z')", { c: 'z' }), false);
+});
+
+/** A run whose fix round ran on `engine`, with what came after it. */
+function fixedRun(engine, after, extra = {}) {
+  const common = {
+    'steps.plan.outputs.mode': engine,
+    'steps.plan.outputs.can_fix': 'true',
+    'github.event.pull_request.head.repo.full_name': 'acme/shop',
+    'github.event.pull_request.base.repo.full_name': 'acme/shop',
+  };
+  return engine === 'platform'
+    ? { ...common, 'steps.platform-fix.outputs.fixed': 'true', 'steps.plan.outputs.needs_app': 'true', 'steps.job-reverified.outputs.verdict': after, ...extra }
+    : { ...common, 'steps.claude-verify.outputs.fixed': 'true', 'steps.verdict.outputs.status': after, ...extra };
+}
+
+test('outcome: a fix lands only when the verification after it passed, on either engine', () => {
+  for (const [name, event] of [['Commit the fixes to the pull request branch', 'pull_request'], ['Create fix PR', 'push']]) {
+    const condition = conditionOf(name);
+    for (const engine of ['platform', 'local']) {
+      assert.equal(evaluate(condition, { ...fixedRun(engine, 'pass'), 'github.event_name': event }), true, `${name} ${engine} pass`);
+      for (const after of ['not_applicable', 'fail', 'unknown', '']) {
+        assert.equal(evaluate(condition, { ...fixedRun(engine, after), 'github.event_name': event }), false, `${name} ${engine} ${after || 'none'}`);
+      }
+    }
+    // A deployed URL cannot be verified again after the fix: its fix lands as
+    // it always did, and the gate reads the first verdict.
+    assert.equal(evaluate(condition, {
+      ...fixedRun('platform', '', { 'steps.plan.outputs.needs_app': 'false' }), 'github.event_name': event,
+    }), true, `${name} deployed URL`);
+    // No fix, nothing to land.
+    assert.equal(evaluate(condition, {
+      ...fixedRun('platform', 'pass', { 'steps.platform-fix.outputs.fixed': 'false' }), 'github.event_name': event,
+    }), false, `${name} no fix`);
+  }
+});
+
+test('action.yml: the gate knows whether a fix was applied', () => {
+  const gate = STEPS[STEPS.length - 1];
+  assert.match(gate.header, /\n\s+FIX_APPLIED: \$\{\{ \(steps\.platform-fix\.outputs\.fixed == 'true' \|\| steps\.claude-verify\.outputs\.fixed == 'true'\) && 'true' \|\| 'false' \}\}/);
+  const expression = gate.header.match(/FIX_APPLIED: \$\{\{ (.*) \}\}/)[1];
+  const answer = (values) => {
+    // `x && 'true' || 'false'` is the language's conditional: a truthy test gives 'true'.
+    const test = expression.replace(/ && 'true' \|\| 'false'$/, '');
+    return evaluate(test, values) ? 'true' : 'false';
+  };
+  assert.equal(answer({ 'steps.platform-fix.outputs.fixed': 'true' }), 'true');
+  assert.equal(answer({ 'steps.claude-verify.outputs.fixed': 'true' }), 'true');
+  assert.equal(answer({ 'steps.platform-fix.outputs.fixed': 'false' }), 'false');
+  assert.equal(answer({}), 'false');
 });

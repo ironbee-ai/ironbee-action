@@ -1775,22 +1775,22 @@ runs:
     # `actions/checkout` leaves a pull_request run on a detached merge commit
     # that belongs to no branch, so the push names the head ref explicitly.
     #
-    # A fix the re-verification rejected is not pushed, the same rule the fix PR
-    # follows and for a stronger reason: this branch belongs to whoever opened
-    # the pull request, and putting an unverified commit on it is more intrusive
-    # than opening a pull request they can ignore. Only `fail` blocks — an empty
-    # verdict means no re-verification ran and `unknown` means one ran without
-    # concluding, and neither is evidence against the fix.
+    # A fix is pushed only when the verification after it passed, the same rule
+    # the fix PR follows and for a stronger reason: this branch belongs to
+    # whoever opened the pull request, and putting an unverified commit on it is
+    # more intrusive than opening a pull request they can ignore. A `fail`,
+    # `unknown` or `not_applicable` after the fix, or none at all, keeps it off.
+    # A deployed URL is the exception: it serves what was deployed, so no
+    # verification after the fix can run there, and its fix lands unverified.
     - name: Commit the fixes to the pull request branch
       if: >-
         always() && steps.plan.outputs.mode != '' &&
         (github.event_name == 'pull_request' || github.event_name == 'issue_comment') &&
         steps.plan.outputs.can_fix == 'true' &&
-        (steps.platform-fix.outputs.fixed == 'true' || steps.claude-verify.outputs.fixed == 'true') &&
         github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
         steps.comment-pr.outputs.is_fork != 'true' &&
-        steps.job-reverified.outputs.verdict != 'fail' &&
-        steps.verdict.outputs.status != 'fail'
+        ((steps.platform-fix.outputs.fixed == 'true' && (steps.plan.outputs.needs_app != 'true' || steps.job-reverified.outputs.verdict == 'pass')) ||
+        (steps.claude-verify.outputs.fixed == 'true' && steps.verdict.outputs.status == 'pass'))
       shell: bash
       working-directory: ${{ inputs.working_directory }}
       env:
@@ -1840,24 +1840,19 @@ runs:
         echo "Pushed the fixes to ${HEAD_REF}"
 
     # ── Fix PR for non-PR events ──────────────────────────────────────
-    # A fix the re-verification rejected opens nothing. The PR's whole claim is
-    # that it repairs what the run reported, and the one piece of evidence about
-    # that says otherwise — so opening it would put a claim in front of a
-    # reviewer that the run itself already contradicted.
-    #
-    # Only `fail` blocks. An empty verdict means no re-verification ran (a
-    # deployed URL serves what was deployed, so a second run there would verify
-    # the same bytes), and `unknown` means one ran without reaching a verdict —
-    # neither is evidence against the fix, and discarding it on either would
-    # throw away good work over a missing signal.
+    # A fix PR opens only when the verification after the fix passed. The PR's
+    # whole claim is that it repairs what the run reported, and a `fail`,
+    # `unknown` or `not_applicable` after it, or none at all, does not back that
+    # claim. A deployed URL is the exception: it serves what was deployed, so no
+    # verification after the fix can run there, and its PR is the way the fix
+    # reaches a deployment to be verified.
     - name: Create fix PR
       if: >-
         always() && steps.plan.outputs.mode != '' &&
         github.event_name != 'pull_request' && github.event_name != 'issue_comment' &&
         steps.plan.outputs.can_fix == 'true' &&
-        (steps.platform-fix.outputs.fixed == 'true' || steps.claude-verify.outputs.fixed == 'true') &&
-        steps.job-reverified.outputs.verdict != 'fail' &&
-        steps.verdict.outputs.status != 'fail'
+        ((steps.platform-fix.outputs.fixed == 'true' && (steps.plan.outputs.needs_app != 'true' || steps.job-reverified.outputs.verdict == 'pass')) ||
+        (steps.claude-verify.outputs.fixed == 'true' && steps.verdict.outputs.status == 'pass'))
       shell: bash
       working-directory: ${{ inputs.working_directory }}
       env:
@@ -2020,6 +2015,8 @@ runs:
         PLATFORM_VERDICT: ${{ steps.job-reverified.outputs.verdict || steps.job.outputs.verdict }}
         LOCAL_VERDICT: ${{ steps.verdict.outputs.status }}
         CLAIM_REFUSAL: ${{ steps.job.outputs.claim_refusal }}
+        # A not_applicable after a fix leaves the fix unverified, so it fails.
+        FIX_APPLIED: ${{ (steps.platform-fix.outputs.fixed == 'true' || steps.claude-verify.outputs.fixed == 'true') && 'true' || 'false' }}
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         node "${{ github.action_path }}/../scripts/gate.js"
