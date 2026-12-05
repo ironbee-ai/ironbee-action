@@ -289,10 +289,14 @@ test('action.yml: a pull request is from a fork when its head repository is not 
     header('Resolve the verification plan'),
     /IS_FORK: \$\{\{ github\.event_name == 'issue_comment' && steps\.comment-pr\.outputs\.is_fork \|\| \(github\.event\.pull_request && github\.event\.pull_request\.head\.repo\.full_name != github\.event\.pull_request\.base\.repo\.full_name\) \}\}/,
   );
+  const commit = header('Commit the fixes to the pull request branch');
   assert.match(
-    header('Commit the fixes to the pull request branch'),
+    commit,
     /github\.event\.pull_request\.head\.repo\.full_name == github\.event\.pull_request\.base\.repo\.full_name &&/,
   );
+  // A comment event carries no pull request, so the comparison above holds for
+  // every comment run: there the lookup's answer is the only guard.
+  assert.match(commit, /steps\.comment-pr\.outputs\.is_fork != 'true' &&/);
 });
 
 // A plain issue has no pull request: the comment is neither read nor looked up,
