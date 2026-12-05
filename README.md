@@ -307,6 +307,11 @@ A fork's run claims when all of these hold:
 
 Any other fork run is refused, and the error says what is missing.
 
+A fork's run gets no repository variables either, so a job `if:` that waits for a
+variable to be `'true'` skips every fork pull request. To keep forks of your
+repository quiet, name the repository instead:
+`if: github.repository == 'owner/repo'`.
+
 Two settings decide whether fork pull requests are verified, and the workflow
 needs nothing else:
 
