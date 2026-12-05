@@ -1801,15 +1801,15 @@ test('local run: an API\'s prompt says it is verified by calling it, and asks fo
   assert.match(web, /cycle-<N>\/screenshots\/\n.*cycle-<N>\/recordings\/\nExamples:/);
 });
 
-/** The reachability check of a deployed URL answering `status`, for `type`. */
-function probeAnswering(status, type) {
+/** The reachability check of a deployed URL answering `status`, for `type`, under `mode`. */
+function probeAnswering(status, type, mode = 'platform') {
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'curl-stub-'));
   fs.writeFileSync(path.join(bin, 'curl'), `#!/usr/bin/env bash\ncat >/dev/null\nprintf "${status} "\n`, { mode: 0o755 });
   return spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', (() => {
     const body = step('Check the deployment is reachable');
     const script = body.slice(body.indexOf('HEADER_LINES=""'));
     return script.replace(/\$\{\{ ([^}]+?) \}\}/g, (match, expression) => ({
-      'steps.plan.outputs.mode': 'platform',
+      'steps.plan.outputs.mode': mode,
       'github.action_path': ROOT,
     })[expression]);
   })()], {
@@ -1833,6 +1833,19 @@ test('reachability: an API that refuses a call without credentials is a warning,
     assert.match(web.stdout, /^::error::https:\/\/api\.example\.com answers \d+ — it is behind deployment protection\.$/m);
   }
   assert.match(probeAnswering('200', 'api').stdout, /^https:\/\/api\.example\.com answers 200$/m);
+});
+
+// The headers reach the platform's run alone, so each engine is told only what
+// works in it: the local agent has its prompt and nothing else.
+test('reachability: an API\'s credentials advice follows the engine', () => {
+  const platform = probeAnswering('401', 'api', 'platform');
+  assert.equal(platform.status, 0);
+  assert.match(platform.stdout, /^::warning::https:\/\/api\.example\.com answers 401\. If the API needs credentials, give the platform them in app_secret_headers, or say in verification_prompt how to obtain them\.$/m);
+
+  const local = probeAnswering('403', 'api', 'local');
+  assert.equal(local.status, 0);
+  assert.match(local.stdout, /^::warning::https:\/\/api\.example\.com answers 403\. If the API needs credentials, say in verification_prompt how the agent obtains them\.$/m);
+  assert.doesNotMatch(local.stdout, /app_secret_headers|app_headers|platform/);
 });
 
 test('action.yml: the fix round\'s prompt knows what was verified', () => {

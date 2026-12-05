@@ -4,11 +4,11 @@ GitHub Action for IronBee CLI — Verify and fix code changes using IronBee DevT
 
 ## Project Overview
 
-This is a **composite GitHub Action** that orchestrates [IronBee CLI](https://github.com/ironbee-ai/ironbee-cli) and [Claude Code CLI](https://github.com/anthropics/claude-code) to automatically verify code changes in a browser and fix issues found. Supports push, PR, manual (`workflow_dispatch`), and scheduled (`schedule`) triggers.
+This is a **composite GitHub Action** that orchestrates [IronBee CLI](https://github.com/ironbee-ai/ironbee-cli) and [Claude Code CLI](https://github.com/anthropics/claude-code) to automatically verify code changes against a running application (a web application in a browser, or an API by calling it, as `verification_type` says) and fix issues found. Supports push, PR, manual (`workflow_dispatch`), and scheduled (`schedule`) triggers.
 
 ## Two verification modes
 
-The verification runs either on the **IronBee platform** (a verification job created through `ironbee verify run web`, followed to a verdict) or **locally** (Claude Code on the runner, as it always did). `verification_mode` picks; `auto` reads repository visibility and whether an Anthropic credential is set. Off github.com (a GHE.com tenant, a GitHub Enterprise Server) the repository counts as private: the platform reads it only through the App registered for its host.
+The verification runs either on the **IronBee platform** (a verification job created through `ironbee verify run web` or `ironbee verify run api`, as `verification_type` says, followed to a verdict) or **locally** (Claude Code on the runner, as it always did). `verification_mode` picks; `auto` reads repository visibility and whether an Anthropic credential is set. Off github.com (a GHE.com tenant, a GitHub Enterprise Server) the repository counts as private: the platform reads it only through the App registered for its host.
 
 Everything after the verdict is shared: the fix round, the commit, the PR, the report. That is why the agent no longer commits — where a fix lands depends on the trigger, and a step decides it.
 
@@ -28,7 +28,7 @@ Nothing is written to disk for it; the values live only in those steps' environm
 
 ## A web application or an API
 
-`verification_type` (`web` by default, or `api`) is resolved and checked by `resolve-plan.js` and published as the plan's `verification_type` output. On the platform it is the CLI's target word, `ironbee verify run "$VERIFICATION_TYPE"`, in both the verification and the re-verification, a fork's claim included: the CLI's two targets take the same options, so nothing else differs. On the runner, an API is verified with the backend DevTools, whose protocol calls are the backend cycle's evidence: the `Configure IronBee` step turns `backend` on and `browser` off after the `ironbee_extra_config` merge, so no setting brings the browser back, and the Playwright cache and the Chromium install are skipped. The local prompt says the application is an API verified by calling it, and asks for requests and responses as evidence instead of screenshots. A deployed API answering 401 or 403 to the reachability check is a warning, not the deployment-protection refusal. The fix round's prompt reads the type too.
+`verification_type` (`web` by default, or `api`) is resolved and checked by `resolve-plan.js` and published as the plan's `verification_type` output. On the platform it is the CLI's target word, `ironbee verify run "$VERIFICATION_TYPE"`, in both the verification and the re-verification, a fork's claim included: the CLI's two targets take the same options, so nothing else differs. On the runner, an API is verified with the backend DevTools, whose protocol calls are the backend cycle's evidence: the `Configure IronBee` step turns `backend` on and `browser` off after the `ironbee_extra_config` merge, so no setting brings the browser back, and the Playwright cache and the Chromium install are skipped. The local prompt says the application is an API verified by calling it, and asks for requests and responses as evidence instead of screenshots. A deployed API answering 401 or 403 to the reachability check is a warning, not the deployment-protection refusal, and its advice follows the engine: `app_secret_headers` or `verification_prompt` on the platform, `verification_prompt` alone on the runner, where the headers do nothing. The fix round's prompt reads the type too.
 
 ## How It Works (local mode)
 

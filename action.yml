@@ -644,8 +644,14 @@ runs:
 
         # An API commonly refuses a call without credentials: that is the API
         # answering, not a login page standing in front of it.
+        # The headers reach the platform's run alone; the local agent has only
+        # its prompt.
         if [ "$VERIFICATION_TYPE" = "api" ] && { [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ]; }; then
-          echo "::warning::$APP_URL answers $STATUS. If the API needs credentials, give the platform them in app_secret_headers, or say in verification_prompt how to obtain them."
+          if [ "${{ steps.plan.outputs.mode }}" = "platform" ]; then
+            echo "::warning::$APP_URL answers $STATUS. If the API needs credentials, give the platform them in app_secret_headers, or say in verification_prompt how to obtain them."
+          else
+            echo "::warning::$APP_URL answers $STATUS. If the API needs credentials, say in verification_prompt how the agent obtains them."
+          fi
         elif [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ]; then
           echo "::error::$APP_URL answers $STATUS — it is behind deployment protection."
           echo "::error::The verification would report on the login page rather than on the application."

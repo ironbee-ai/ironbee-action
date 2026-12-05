@@ -59,8 +59,10 @@ runner, and both run in either mode.
   the requests it made and the responses they got as the run's evidence.
 - **A deployed API that answers 401 or 403** to the action's first request is a
   warning, not a refusal: an API that needs credentials says so, where a web
-  application would be showing a login page. Give the platform its credentials
-  in `app_secret_headers`, or say in `verification_prompt` how to obtain them.
+  application would be showing a login page. On the platform, give the run the
+  credentials in `app_secret_headers`, or say in `verification_prompt` how to
+  obtain them. On this runner the headers do nothing, so say it in
+  `verification_prompt`.
 
 ## What a run does
 
