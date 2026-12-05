@@ -183,7 +183,7 @@ copied into `fallback`.
 - A commit is looked up with `git rev-list -n 1 --missing=print`, never `cat-file -e`: in a history without file contents that asks origin for a commit it lacks, and a server that serves any commit by id hands back one a force-push left behind
 - **NEVER update the `v1` tag** — it is published on GitHub Marketplace and used by external users. Use `v0` tag for development and testing
 - The action performs the commit and the push; the agent only edits files
-- The last step in `action.yml` is the gate that exits with the verification's result. Nothing may be added after it
+- The last step in `action.yml` is the gate that exits with the verification's result. Nothing may be added after it. It passes on a `pass` or `not_applicable` verdict. On the platform engine the CLI exits 1 for `not_applicable` on purpose, so exit 1 with that verdict passes, with a notice that nothing was verified; any other non-zero exit fails, as does exit 1 with any other verdict. The report says "Nothing was verified" under a `not_applicable` badge, with the verdict's reason
 
 ## Related Projects
 

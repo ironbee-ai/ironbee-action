@@ -657,7 +657,7 @@ nobody validates is a setting that silently did not apply.
 
 | Output | Description |
 |--------|-------------|
-| `verdict` | `pass`, `fail`, `not_applicable`, or `unknown` |
+| `verdict` | `pass`, `fail`, `not_applicable`, or `unknown`. The job passes on `pass` and on `not_applicable`, which means the run verified nothing: the report says so and why, and in platform mode the job also carries a notice |
 | `mode` | Where the verification ran: `platform` or `local` |
 | `job_id` | Verification job id — platform mode only |
 | `job_url` | IronBee Console link for the run — platform mode only, once the job has started |
