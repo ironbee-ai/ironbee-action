@@ -621,8 +621,14 @@ runs:
         # Only a platform run sends them; the local agent does not.
         # Read into this shell and handed to curl on stdin, never as arguments.
         HEADER_LINES=""
+        # Whether those lines hold an app_secret_headers one, the only kind
+        # that carries credentials, for an API's advice below.
+        SECRET_SENT=false
         if [ "${{ steps.plan.outputs.mode }}" = "platform" ]; then
           HEADER_LINES="$(node "${{ github.action_path }}/../scripts/resolve-plan.js" --header-lines "--claim=$CLAIM")"
+          if [ -n "$(node "${{ github.action_path }}/../scripts/resolve-plan.js" --secret-header-args "--claim=$CLAIM")" ]; then
+            SECRET_SENT=true
+          fi
         fi
         # Redirects are never followed, with headers or without: curl repeats
         # custom headers to every host it is redirected to, and these carry
@@ -646,11 +652,12 @@ runs:
 
         # An API commonly refuses a call without credentials: that is the API
         # answering, not a login page standing in front of it.
-        # The advice follows what was sent: headers this request carried were
-        # refused already, and only the platform's run sends them at all. The
-        # local agent has its prompt alone.
+        # The advice follows what was sent: a secret header this request
+        # carried was refused already, and only the platform's run sends one at
+        # all. Plain headers carry no credentials. The local agent has its
+        # prompt alone.
         if [ "$VERIFICATION_TYPE" = "api" ] && { [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ]; }; then
-          if [ -n "$HEADER_LINES" ]; then
+          if [ "$SECRET_SENT" = "true" ]; then
             echo "::warning::$APP_URL answers $STATUS with the headers given. Check that the credentials in them are valid for this API, or say in verification_prompt how to obtain them."
           elif [ "${{ steps.plan.outputs.mode }}" = "platform" ]; then
             echo "::warning::$APP_URL answers $STATUS. If the API needs credentials, give the platform them in app_secret_headers, or say in verification_prompt how to obtain them."

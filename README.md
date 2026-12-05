@@ -62,7 +62,8 @@ runner, and both run in either mode.
   application would be showing a login page. On the platform, give the run the
   credentials in `app_secret_headers`, or say in `verification_prompt` how to
   obtain them. The request carries the headers you gave, so a 401 or 403 that
-  answers them says to check that their credentials are valid for the API. On
+  answers `app_secret_headers` says to check that their credentials are valid
+  for the API. Plain `app_headers` carry no credentials. On
   this runner the headers do nothing, so say it in `verification_prompt`.
 
 ## What a run does

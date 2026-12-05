@@ -1861,16 +1861,23 @@ test('reachability: an API\'s credentials advice follows the engine', () => {
 // is no advice. Decided by what was sent: only the platform's check sends them.
 test('reachability: an API that refuses the headers given is told to check them', () => {
   const carried = 'with the headers given. Check that the credentials in them are valid for this API, or say in verification_prompt how to obtain them.';
-  for (const headers of [{ INPUT_APP_SECRET_HEADERS: 'Authorization: Bearer expired' }, { INPUT_APP_HEADERS: 'X-Api-Key: wrong' }]) {
+  for (const headers of [
+    { INPUT_APP_SECRET_HEADERS: 'Authorization: Bearer expired' },
+    { INPUT_APP_SECRET_HEADERS: 'Authorization: Bearer expired', INPUT_APP_HEADERS: 'X-Tenant: acme' },
+  ]) {
     const sent = probeAnswering('401', 'api', 'platform', headers);
     assert.equal(sent.status, 0);
     assert.ok(sent.stdout.includes(`::warning::https://api.example.com answers 401 ${carried}\n`), sent.stdout);
     assert.doesNotMatch(sent.stdout, /give the platform them in app_secret_headers/);
   }
 
-  // None configured: the platform's advice as before.
-  assert.match(probeAnswering('403', 'api', 'platform').stdout,
-    /^::warning::https:\/\/api\.example\.com answers 403\. If the API needs credentials, give the platform them in app_secret_headers, or say in verification_prompt how to obtain them\.$/m);
+  // None configured, or plain ones alone, which carry no credentials: the
+  // platform's advice as before.
+  const noCredentials = /^::warning::https:\/\/api\.example\.com answers 403\. If the API needs credentials, give the platform them in app_secret_headers, or say in verification_prompt how to obtain them\.$/m;
+  assert.match(probeAnswering('403', 'api', 'platform').stdout, noCredentials);
+  const plainOnly = probeAnswering('403', 'api', 'platform', { INPUT_APP_HEADERS: 'X-Tenant: acme' });
+  assert.match(plainOnly.stdout, noCredentials);
+  assert.doesNotMatch(plainOnly.stdout, /with the headers given/);
 
   // Configured, but the local engine's check sends none: the local advice.
   const local = probeAnswering('401', 'api', 'local', { INPUT_APP_SECRET_HEADERS: 'Authorization: Bearer x' });
