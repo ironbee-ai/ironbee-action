@@ -323,6 +323,27 @@ test('find node: a copy marked complete whose node no longer runs is not used, a
   assert.ok(fs.existsSync(path.join(runnerTemp, 'ironbee-node', `node-v22.99.0-${OS}-${ARCH}.complete`)));
 });
 
+// A leftover of the new build's name that cannot be removed: moved in on top
+// of it, the build would land inside it, and the marker would vouch for the
+// old copy's node.
+test('find node: a leftover of the same name that cannot be removed stops the download, with no marker and no copy inside it', { skip: process.getuid?.() === 0 }, () => {
+  const runnerTemp = temporary('find-node-stuck-');
+  const name = `node-v22.99.0-${OS}-${ARCH}`;
+  const stuck = leftover(runnerTemp, '22.99.0', { marked: false, runs: false });
+  fs.chmodSync(stuck.bin, 0o555);
+  try {
+    const result = find({ reuse: runnerTemp, distUrl: dist().url });
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, new RegExp(`::warning::could not remove the earlier ${name.replace(/\./g, '\\.')} from `));
+    assert.equal(result.written, '');
+    const root = path.join(runnerTemp, 'ironbee-node');
+    assert.deepEqual(fs.readdirSync(root), [name]);
+    assert.deepEqual(fs.readdirSync(path.join(root, name)), ['bin']);
+  } finally {
+    fs.chmodSync(stuck.bin, 0o755);
+  }
+});
+
 test('find node: a download that does not match its SHA-256 is not used, and both values are named', () => {
   const { url, sum } = dist({ badSum: true });
   const result = find({ distUrl: url });
