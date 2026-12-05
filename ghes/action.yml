@@ -482,9 +482,11 @@ runs:
         GH_HOST: ${{ steps.github-host.outputs.host }}
         GH_TOKEN: ${{ inputs.github_token }}
         GH_ENTERPRISE_TOKEN: ${{ inputs.github_token }}
-        # The pull_request event carries the answer; a comment event does not,
-        # so the step above reads it back and both arrive here as one flag.
-        IS_FORK: ${{ github.event_name == 'issue_comment' && steps.comment-pr.outputs.is_fork || github.event.pull_request.head.repo.fork }}
+        # A fork pull request is one whose head repository is not its base.
+        # `head.repo.fork` is not that: it is true of every pull request inside
+        # a repository that is itself a fork. A comment event carries neither
+        # repository, so the step above reads the answer back.
+        IS_FORK: ${{ github.event_name == 'issue_comment' && steps.comment-pr.outputs.is_fork || (github.event.pull_request && github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name) }}
         COMMAND_FIX: ${{ steps.command.outputs.fix }}
         COMMAND_MATCHED: ${{ steps.command.outputs.matched }}
         COMMENT_ON_PULL_REQUEST: ${{ github.event.issue.pull_request && 'true' || 'false' }}
@@ -1579,7 +1581,7 @@ runs:
         (github.event_name == 'pull_request' || github.event_name == 'issue_comment') &&
         steps.plan.outputs.can_fix == 'true' &&
         (steps.platform-fix.outputs.fixed == 'true' || steps.claude-verify.outputs.fixed == 'true') &&
-        github.event.pull_request.head.repo.fork != true &&
+        github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name &&
         steps.comment-pr.outputs.is_fork != 'true' &&
         steps.job-reverified.outputs.verdict != 'fail' &&
         steps.verdict.outputs.status != 'fail'
