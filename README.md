@@ -314,7 +314,8 @@ must then still find `actions/upload-artifact@v4`, which that entry point names)
   certificate, `NODE_EXTRA_CA_CERTS` naming it.
 - A runner reaches, on 443, the IronBee API and collector, the npm registry,
   Anthropic's API whenever fixing is on or the mode is local, Playwright's browser
-  download in local mode, github.com for the Node download, and, in platform mode
+  download in local mode, github.com for the Node download when the job has no
+  Node.js 22 or newer, and, in platform mode
   with the application on the runner, the verification tunnel's endpoint the API
   gives the run.
 - The server's entry point uploads the evidence and the application log with
@@ -379,6 +380,10 @@ Two ways past it:
     app_start_command: 'npm run dev'
     app_url: 'http://localhost:3000'
 ```
+
+These commands run on the job's own Node.js when it is 22 or newer, the one an
+`actions/setup-node` step before the action set up. Without one, the action sets
+up Node.js 22 for its CLI, and the commands run on that.
 
 ### With Custom Instructions
 

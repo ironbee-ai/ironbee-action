@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 
 // The seams between `action.yml` and `scripts/resolve-plan.js`, which no unit
 // test can see. Each one has already broken once: a rename left `inputs.model`
@@ -900,7 +900,7 @@ function checkoutFarBehindMain(cloneArgs = ['--no-single-branch']) {
 // that moved further than that hid the merge base the diff is measured from.
 test('fetch: a base branch far ahead of the fork still has its merge base', () => {
   const { dir, forkPoint } = checkoutFarBehindMain();
-  runPiece('Fetch git history for diff', 'git fetch --unshallow origin', null, {}, dir, { BASE_REF: 'main' });
+  runPiece('Fetch git history for diff', 'git fetch --unshallow', null, {}, dir, { BASE_REF: 'main' });
 
   const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
   assert.equal(git('rev-parse', '--is-shallow-repository'), 'false');
@@ -911,9 +911,118 @@ test('fetch: a base branch far ahead of the fork still has its merge base', () =
 // that named no destination left origin/<base> missing.
 test('fetch: a single-branch checkout ends with origin/<base>', () => {
   const { dir, forkPoint } = checkoutFarBehindMain(['--single-branch']);
-  runPiece('Fetch git history for diff', 'git fetch --unshallow origin', null, {}, dir, { BASE_REF: 'main' });
+  runPiece('Fetch git history for diff', 'git fetch --unshallow', null, {}, dir, { BASE_REF: 'main' });
 
   const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
   assert.match(git('rev-parse', '--verify', 'refs/remotes/origin/main'), /^[0-9a-f]{40,64}$/);
   assert.equal(git('merge-base', 'HEAD', 'origin/main'), forkPoint);
+});
+
+/**
+ * A one-commit-deep checkout of `feature`, from an upstream that serves a
+ * filtered fetch as GitHub does. `app.txt` changed in every commit.
+ */
+function checkoutWithContents() {
+  const upstream = fs.mkdtempSync(path.join(os.tmpdir(), 'upstream-'));
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: upstream, encoding: 'utf8' }).trim();
+  const commit = (text) => {
+    fs.writeFileSync(path.join(upstream, 'app.txt'), `${text}\n`);
+    git('add', 'app.txt');
+    git('commit', '-q', '-m', text);
+  };
+  git('init', '-q', '-b', 'main');
+  git('config', 'uploadpack.allowFilter', 'true');
+  git('config', 'uploadpack.allowAnySHA1InWant', 'true');
+  commit('fork point');
+  git('checkout', '-q', '-b', 'feature');
+  commit('feature 1');
+  commit('feature 2');
+  git('checkout', '-q', 'main');
+  commit('main 1');
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'checkout-')), 'repo');
+  execFileSync('git', ['clone', '-q', '--depth', '1', '--no-single-branch', '--branch', 'feature', `file://${upstream}`, dir]);
+  return dir;
+}
+
+// The whole history of a large repository is hundreds of megabytes of file
+// contents the run never reads. The commits and trees alone answer whether two
+// commits differ, and a diff fetches the contents it shows.
+test('fetch: the history comes without file contents, and a diff fetches the ones it reads', () => {
+  const dir = checkoutWithContents();
+  runPiece('Fetch git history for diff', 'git fetch --unshallow', null, {}, dir, { BASE_REF: 'main' });
+
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+  assert.equal(git('rev-parse', '--is-shallow-repository'), 'false');
+  assert.match(git('rev-list', '--objects', '--missing=print', 'HEAD', 'origin/main'), /^\?[0-9a-f]{40,64}$/m);
+
+  // With nowhere to fetch from, a fetch would fail the command (128).
+  const offline = spawnSync('git', ['-c', 'remote.origin.url=file:///nowhere', 'diff', '--quiet', 'HEAD~2', 'HEAD'], { cwd: dir });
+  assert.equal(offline.status, 1);
+
+  const diff = git('diff', 'origin/main...HEAD');
+  assert.match(diff, /^-fork point$/m);
+  assert.match(diff, /^\+feature 2$/m);
+});
+
+// A git that predates the filter refuses the option. The history still arrives.
+test('fetch: a git without the filter takes the whole history', () => {
+  const { dir, forkPoint } = checkoutFarBehindMain();
+  const real = execFileSync('bash', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'old-git-'));
+  fs.writeFileSync(path.join(bin, 'git'), [
+    '#!/bin/bash',
+    'for arg in "$@"; do',
+    '  case "$arg" in --filter=*) echo "error: unknown option" >&2; exit 129 ;; esac',
+    'done',
+    `exec "${real}" "$@"`,
+    '',
+  ].join('\n'), { mode: 0o755 });
+  runPiece('Fetch git history for diff', 'git fetch --unshallow', null, {}, dir, {
+    BASE_REF: 'main',
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+  });
+
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+  assert.equal(git('rev-parse', '--is-shallow-repository'), 'false');
+  assert.equal(git('merge-base', 'HEAD', 'origin/main'), forkPoint);
+});
+
+// ─── The job's Node.js ───────────────────────────────────────────────────────
+
+/** What the lookup answers when `node` prints `printed` (or fails, for null). */
+function nodeFound(printed) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'node-'));
+  fs.writeFileSync(
+    path.join(bin, 'node'),
+    `#!/bin/bash\n${printed === null ? 'exit 127' : `echo "${printed}"`}\n`,
+    { mode: 0o755 },
+  );
+  const output = path.join(bin, 'output');
+  fs.writeFileSync(output, '');
+  runPiece("Find the job's Node.js", 'MAJOR=', null, {}, bin, {
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    GITHUB_OUTPUT: output,
+  });
+  return fs.readFileSync(output, 'utf8').trim();
+}
+
+// A Node.js set up here goes first on the PATH for the rest of the job, so the
+// application's own commands would run on it and not on the one the workflow
+// chose. The CLI needs 22: a job that has it keeps its own.
+test("action.yml: the job's Node.js is kept when the CLI can run on it", () => {
+  assert.equal(nodeFound('22'), 'found=true');
+  assert.equal(nodeFound('24'), 'found=true');
+  assert.equal(nodeFound('20'), 'found=false');
+  assert.equal(nodeFound('not a version'), 'found=false');
+  assert.equal(nodeFound(null), 'found=false');
+
+  const names = STEPS.map((s) => s.name);
+  const lookup = names.indexOf("Find the job's Node.js");
+  const setup = names.indexOf('Setup Node.js');
+  assert.notEqual(lookup, -1);
+  assert.equal(setup, lookup + 1);
+  assert.match(STEPS[lookup].header, /\n\s+id: node\n/);
+  const setupStep = step('Setup Node.js');
+  assert.match(setupStep, /\n\s+if: steps\.node\.outputs\.found != 'true'\n/);
+  assert.match(setupStep, /\n\s+node-version: '22'\n/);
 });

@@ -304,8 +304,13 @@ runs:
       env:
         BASE_REF: ${{ github.event.pull_request.base.ref }}
       run: |
-        # Unshallow so git diff / git log always work (even single-commit repos)
-        git fetch --unshallow origin 2>/dev/null || true
+        # Unshallow so git diff / git log always work (even single-commit repos).
+        # File contents are left out where git can leave them: a diff fetches
+        # the ones it reads, and comparing two commits reads none, so a large
+        # repository's whole history is not downloaded first. A git without
+        # the filter takes everything.
+        git fetch --unshallow --filter=blob:none origin 2>/dev/null \
+          || git fetch --unshallow origin 2>/dev/null || true
         # The base named with its destination, so origin/<base> exists whatever
         # the checkout's own refspec covers. A depth makes a complete history
         # shallow again, and a merge base further back than it is then not
@@ -316,10 +321,24 @@ runs:
           git fetch origin ${BASE_REF:+"+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"} 2>/dev/null || true
         fi
 
+    # The job's own Node.js stays when it can run the CLI: one set up here goes
+    # first on the PATH, and the application's commands would run on it too.
+    - name: Find the job's Node.js
+      id: node
+      shell: bash
+      run: |
+        MAJOR="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)"
+        if [ "${MAJOR:-0}" -ge 22 ] 2>/dev/null; then
+          echo "found=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "found=false" >> "$GITHUB_OUTPUT"
+        fi
+
     - name: Setup Node.js
+      if: steps.node.outputs.found != 'true'
       uses: actions/setup-node@v4
       with:
-        node-version: '20'
+        node-version: '22'
 
     # A composite action shares no environment between its steps, so each step
     # that calls `gh` sets GH_HOST from this output and hands the token as both
