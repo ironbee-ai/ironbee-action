@@ -280,6 +280,21 @@ test('action.yml: the fork lookup runs on every pull request comment, whatever t
   assert.match(header('Resolve the verification plan'), /COMMAND_MATCHED: \$\{\{ steps\.command\.outputs\.matched \}\}/);
 });
 
+// `head.repo.fork` says the head repository is a fork of another one, which is
+// true of every pull request inside a forked repository: read as "from a fork",
+// it refused them all.
+test('action.yml: a pull request is from a fork when its head repository is not its base', () => {
+  assert.doesNotMatch(ACTION, /head\.repo\.fork\b(?!`)/);
+  assert.match(
+    header('Resolve the verification plan'),
+    /IS_FORK: \$\{\{ github\.event_name == 'issue_comment' && steps\.comment-pr\.outputs\.is_fork \|\| \(github\.event\.pull_request && github\.event\.pull_request\.head\.repo\.full_name != github\.event\.pull_request\.base\.repo\.full_name\) \}\}/,
+  );
+  assert.match(
+    header('Commit the fixes to the pull request branch'),
+    /github\.event\.pull_request\.head\.repo\.full_name == github\.event\.pull_request\.base\.repo\.full_name &&/,
+  );
+});
+
 // A plain issue has no pull request: the comment is neither read nor looked up,
 // and the plan is told so, which skips the run.
 test('action.yml: a comment on a plain issue is not read and not looked up', () => {
