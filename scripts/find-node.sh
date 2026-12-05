@@ -227,13 +227,24 @@ download() {
   # One already there was not marked complete or does not run, or it would
   # have been used above. Its marker goes first, so none outlives the copy.
   rm -f "${root:?}/$name.complete"
-  rm -rf "${root:?}/$name"
+  rm -rf "${root:?}/$name" 2> /dev/null
+  # Anything left there, mv would put the new build inside it.
+  if [ -e "$root/$name" ] || [ -L "$root/$name" ]; then
+    echo "::warning::could not remove the earlier $name from $root, so the download is not moved in"
+    rm -rf "$work"
+    return 1
+  fi
   if ! mv "$work/$name" "$root/$name"; then
     echo "::warning::could not move the unpacked $name into $root"
     rm -rf "$work"
     return 1
   fi
   rm -rf "$work"
+  # Marked only once it runs as one that qualifies from where it now is.
+  if ! new_enough "$(version_of "$root/$name/bin/node")"; then
+    echo "::warning::$name does not run from $root, so it is not used"
+    return 1
+  fi
   if ! : > "$root/$name.complete"; then
     echo "::warning::could not mark $name complete, so a later use in this job downloads it again"
   fi
