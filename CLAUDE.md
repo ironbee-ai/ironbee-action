@@ -58,6 +58,9 @@ scripts/
   build-fix-prompt.js     # fix-only prompt built from a failing verdict
   fix-paths.js            # the paths a fix touched: a tree snapshot before it, the diff
                           #   after it, and the staging of those paths alone
+  find-node.sh            # the Node.js the action runs on: the job's own when 22 or
+                          #   newer, the tool cache's 22, or nodejs.org's, checked. Shell,
+                          #   because the job may have no Node.js to run a script on
   build-ghes-action.js    # writes ghes/action.yml from action.yml; --check fails on drift
 tests/
   *.test.js               # node --test, no dependencies
@@ -164,6 +167,8 @@ copied into `fallback`.
 - IronBee API key never written to `.ironbee/config.json`; provided as `IRONBEE_API_KEY` env on the `ironbee install` and `claude` steps so hooks and MCP subprocesses inherit it
 - No heredocs in action.yml — all content written via echo/printf to avoid YAML parsing issues
 - Trigger-aware: adapts prompt and fix behavior based on event type
+- The action's Node.js never goes on the job's `PATH`: no `actions/setup-node`, nothing written to `GITHUB_PATH`. `Find the Node.js the action runs on` outputs its `bin` directory, empty when the job's own `node` is 22 or newer. A step that runs `node`, `npm`, `npx`, `ironbee` or `claude` carries `NODE_BIN: ${{ steps.node.outputs.bin }}` and starts with `export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"`. A step that runs an application command (`app_*_command`) leaves its `PATH` the job's and names the action's Node.js on its own calls alone, as `PATH="$ACTION_PATH" …`. `tests/action-inputs.test.js` fails on a call with neither
+- The history comes without file contents on GitHub-hosted runners only (`RUNNER_ENVIRONMENT`): git keeps the filter in the repository's config, and a self-hosted runner keeps its checkout. A filtered fetch that fails puts that config back as it was, so the plain fetch after it is not filtered too
 - **NEVER update the `v1` tag** — it is published on GitHub Marketplace and used by external users. Use `v0` tag for development and testing
 - The action performs the commit and the push; the agent only edits files
 - The last step in `action.yml` is the gate that exits with the verification's result. Nothing may be added after it

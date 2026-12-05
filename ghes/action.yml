@@ -307,12 +307,32 @@ runs:
         BASE_REF: ${{ github.event.pull_request.base.ref }}
       run: |
         # Unshallow so git diff / git log always work (even single-commit repos).
-        # File contents are left out where git can leave them: a diff fetches
-        # the ones it reads, and comparing two commits reads none, so a large
-        # repository's whole history is not downloaded first. A git without
-        # the filter takes everything.
-        git fetch --unshallow --filter=blob:none origin 2>/dev/null \
-          || git fetch --unshallow origin 2>/dev/null || true
+        # On a GitHub-hosted runner the file contents are left out: git fetches
+        # one when a command reads it, so a large repository's whole history is
+        # not downloaded first. The filter stays in the repository's config,
+        # and a self-hosted runner keeps its checkout for later workflows, whose
+        # every fetch would be filtered too: there the history comes whole.
+        FILTERED=false
+        if [ "$RUNNER_ENVIRONMENT" = github-hosted ] \
+           && CONFIG="$(git rev-parse --git-path config 2>/dev/null)" && [ -f "$CONFIG" ]; then
+          # Git writes the filter into the config before it connects, so a
+          # filtered fetch that fails leaves it, and the fetches below would ask
+          # for it and fail too. The config goes back as it was, with a partial
+          # clone's own settings when the checkout was one.
+          SAVED_CONFIG="$(mktemp)"
+          cp "$CONFIG" "$SAVED_CONFIG"
+          if git fetch --unshallow --filter=blob:none origin 2>/dev/null; then
+            FILTERED=true
+          else
+            cp "$SAVED_CONFIG" "$CONFIG"
+          fi
+          rm -f "$SAVED_CONFIG"
+        fi
+        # Anywhere else, and after a filtered fetch that failed, or a git
+        # without the filter: the whole history.
+        if [ "$FILTERED" != true ]; then
+          git fetch --unshallow origin 2>/dev/null || true
+        fi
         # The base named with its destination, so origin/<base> exists whatever
         # the checkout's own refspec covers. A depth makes a complete history
         # shallow again, and a merge base further back than it is then not
@@ -323,24 +343,15 @@ runs:
           git fetch origin ${BASE_REF:+"+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"} 2>/dev/null || true
         fi
 
-    # The job's own Node.js stays when it can run the CLI: one set up here goes
-    # first on the PATH, and the application's commands would run on it too.
-    - name: Find the job's Node.js
+    # The Node.js this action runs on, never put on the job's PATH: setup-node
+    # would put it first for every later step of the job, the user's own
+    # included. Each step that runs the action's tools puts it first on that
+    # step's own PATH, and a step that runs the application's commands leaves
+    # the PATH the job's for them. Empty when the job's own is used.
+    - name: Find the Node.js the action runs on
       id: node
       shell: bash
-      run: |
-        MAJOR="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)"
-        if [ "${MAJOR:-0}" -ge 22 ] 2>/dev/null; then
-          echo "found=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "found=false" >> "$GITHUB_OUTPUT"
-        fi
-
-    - name: Setup Node.js
-      if: steps.node.outputs.found != 'true'
-      uses: actions/setup-node@v4
-      with:
-        node-version: '22'
+      run: bash "${{ github.action_path }}/../scripts/find-node.sh"
 
     # A composite action shares no environment between its steps, so each step
     # that calls `gh` sets GH_HOST from this output and hands the token as both
@@ -350,8 +361,11 @@ runs:
       id: github-host
       shell: bash
       env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
         SERVER_URL: ${{ github.server_url }}
-      run: node "${{ github.action_path }}/../scripts/github-host.js"
+      run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
+        node "${{ github.action_path }}/../scripts/github-host.js"
 
     # ── The comment command ────────────────────────────────────────────
     #
@@ -373,9 +387,12 @@ runs:
       if: github.event_name == 'issue_comment' && github.event.issue.pull_request
       shell: bash
       env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
         COMMENT_BODY: ${{ github.event.comment.body }}
         COMMAND_NAME: ${{ inputs.verification_command }}
-      run: node "${{ github.action_path }}/../scripts/parse-command.js"
+      run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
+        node "${{ github.action_path }}/../scripts/parse-command.js"
 
     # A typed `--` says the author meant an option, so a misspelt one is
     # answered rather than quietly read as prose. The reply is the whole
@@ -459,6 +476,7 @@ runs:
       id: plan
       shell: bash
       env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
         INPUT_VERIFICATION_MODE: ${{ inputs.verification_mode }}
         INPUT_IRONBEE_API_KEY: ${{ inputs.ironbee_api_key }}
         INPUT_ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
@@ -514,6 +532,7 @@ runs:
         BEFORE_SHA: ${{ github.event.before }}
       working-directory: ${{ inputs.working_directory }}
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         # A scheduled run's event carries no repository, and an empty answer
         # reads as public. Asked of the API instead; still empty if it cannot say.
         # gh prints the error body on stdout when the call fails, so that is dropped.
@@ -536,8 +555,10 @@ runs:
           # A base whose tree matches the commit's is a rewrite, not a
           # changeset: the push replaced history without changing content, so
           # measuring from it produces an empty diff and a run with nothing to
-          # review. Asked here because only git can answer it.
-          if git diff --quiet "$BEFORE_SHA" "$COMMIT_SHA" 2>/dev/null; then
+          # review. Asked here because only git can answer it. Without an
+          # external diff git compares the trees alone, and reads no file
+          # contents, which a history without them would have to fetch.
+          if git diff --quiet --no-ext-diff "$BEFORE_SHA" "$COMMIT_SHA" 2>/dev/null; then
             BASE_EMPTY=true
           fi
         fi
@@ -563,10 +584,12 @@ runs:
       if: steps.plan.outputs.target_kind == 'url'
       shell: bash
       env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
         APP_URL: ${{ inputs.app_url }}
         INPUT_APP_HEADERS: ${{ inputs.app_headers }}
         INPUT_APP_SECRET_HEADERS: ${{ inputs.app_secret_headers }}
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         # The headers the run will send, so a protection bypass passes here too.
         # Only a platform run sends them; the local agent's browser does not.
         # Read into this shell and handed to curl on stdin, never as arguments.
@@ -628,7 +651,10 @@ runs:
     - name: Install IronBee CLI
       if: steps.plan.outputs.mode != ''
       shell: bash
+      env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         # Resolve "latest" via `npm view` so the install pins to an explicit
         # version — avoids any dist-tag / CDN cache surprises that can make
         # `npm install -g @ironbee-ai/cli` silently pull an older release.
@@ -650,6 +676,7 @@ runs:
       shell: bash
       working-directory: ${{ inputs.working_directory }}
       env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
         IRONBEE_COLLECTOR_URL: ${{ inputs.ironbee_collector_url }}
         BROWSER_DEVTOOLS_ENABLE: ${{ inputs.ironbee_browser_devtools }}
         BACKEND_DEVTOOLS_ENABLE: ${{ inputs.ironbee_backend_devtools }}
@@ -658,6 +685,7 @@ runs:
         TERMINAL_DEVTOOLS_ENABLE: ${{ inputs.ironbee_terminal_devtools }}
         EXTRA_CONFIG: ${{ inputs.ironbee_extra_config }}
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         mkdir -p .ironbee/artifacts
         ARTIFACTS_DIR="$(pwd)/.ironbee/artifacts" node -e '
           const fs = require("fs");
@@ -749,12 +777,14 @@ runs:
       shell: bash
       working-directory: ${{ inputs.working_directory }}
       env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
         IRONBEE_API_KEY: ${{ inputs.ironbee_api_key }}
         # The sessions in .ironbee/ under the working directory, where the
         # verdict, the evidence and the fix detection read them; the CLI's
         # default keeps them outside the project.
         IRONBEE_RUNTIME_LOCATION: in-project
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         if [ "${{ steps.plan.outputs.exclude_files }}" = "true" ]; then
           # Asked of git: in a subdirectory `.git` is not here, and the patterns
           # are read from the repository root, so they carry this directory's prefix.
@@ -776,8 +806,10 @@ runs:
       if: steps.plan.outputs.mode == 'local'
       shell: bash
       env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
         PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: 'true'
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         # Resolve "latest" via `npm view` so the install pins to an explicit
         # version — same rationale as for @ironbee-ai/cli above.
         VERSION="$(npm view @ironbee-ai/devtools version)"
@@ -788,7 +820,11 @@ runs:
     - name: Install Chromium and system dependencies
       if: steps.plan.outputs.mode == 'local'
       shell: bash
-      run: npx -y playwright install --with-deps chromium ffmpeg
+      env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
+      run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
+        npx -y playwright install --with-deps chromium ffmpeg
 
     # ── Build Verification Prompt ──────────────────────────────────────
     - name: Build verification prompt
@@ -946,7 +982,10 @@ runs:
     - name: Install Claude Code CLI
       if: steps.plan.outputs.mode == 'local'
       shell: bash
+      env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         # Resolve "latest" via `npm view` so the install pins to an explicit
         # version — same rationale as for @ironbee-ai/cli above.
         if [ -z "${{ inputs.claude_code_cli_version }}" ] || [ "${{ inputs.claude_code_cli_version }}" = "latest" ]; then
@@ -1014,12 +1053,14 @@ runs:
       shell: bash
       working-directory: ${{ inputs.working_directory }}
       env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
         IRONBEE_API_KEY: ${{ inputs.ironbee_api_key }}
         API_URL_OVERRIDE: ${{ inputs.ironbee_api_url }}
         USER_PROMPT: ${{ steps.command.outputs.prompt || inputs.verification_prompt }}
         CLI_ARGS: ${{ steps.plan.outputs.cli_args }}
         INPUT_APP_SECRET_HEADERS: ${{ inputs.app_secret_headers }}
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         mkdir -p .ironbee/artifacts
 
         # Exported only when set. The CLI reads this variable before it reads
@@ -1082,7 +1123,10 @@ runs:
       if: always() && steps.plan.outputs.mode == 'platform'
       shell: bash
       working-directory: ${{ inputs.working_directory }}
+      env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         node "${{ github.action_path }}/../scripts/read-job.js" \
           .ironbee/artifacts/job.json "${{ steps.plan.outputs.console_url }}"
 
@@ -1093,6 +1137,7 @@ runs:
       shell: bash
       working-directory: ${{ inputs.working_directory }}
       env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
         ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
         CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude_code_oauth_token }}
         IRONBEE_API_KEY: ${{ inputs.ironbee_api_key }}
@@ -1100,6 +1145,7 @@ runs:
         # Its hooks write the session in .ironbee/, as above.
         IRONBEE_RUNTIME_LOCATION: in-project
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         # Write prompt to file and pipe to claude
         PROMPT_FILE=$(mktemp)
         printf "%s" "$PROMPT_CONTENT" > "$PROMPT_FILE"
@@ -1167,7 +1213,10 @@ runs:
     - name: Install Claude Code CLI for the fix round
       if: steps.plan.outputs.mode == 'platform' && steps.plan.outputs.can_fix == 'true' && steps.job.outputs.verdict == 'fail'
       shell: bash
+      env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         if [ -z "${{ inputs.claude_code_cli_version }}" ] || [ "${{ inputs.claude_code_cli_version }}" = "latest" ]; then
           VERSION="$(npm view @anthropic-ai/claude-code version)"
         else
@@ -1183,10 +1232,12 @@ runs:
       shell: bash
       working-directory: ${{ inputs.working_directory }}
       env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
         ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
         CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude_code_oauth_token }}
         IRONBEE_PROMPT_NONCE: ${{ github.run_id }}-${{ github.run_attempt }}
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         PROMPT_FILE=.ironbee/fix-prompt.txt
         set +e
         node "${{ github.action_path }}/../scripts/build-fix-prompt.js" \
@@ -1268,6 +1319,7 @@ runs:
       shell: bash
       working-directory: ${{ inputs.working_directory }}
       env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
         IRONBEE_API_KEY: ${{ inputs.ironbee_api_key }}
         API_URL_OVERRIDE: ${{ inputs.ironbee_api_url }}
         CLI_ARGS: ${{ steps.plan.outputs.cli_args }}
@@ -1283,6 +1335,10 @@ runs:
         if [ -n "$API_URL_OVERRIDE" ]; then
           export IRONBEE_API_URL="$API_URL_OVERRIDE"
         fi
+
+        # The application's commands run on the job's own PATH, and this
+        # action's own calls below name its Node.js.
+        ACTION_PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
 
         # The running application is the pre-fix code. Replacing it is what
         # makes the second run mean anything at all — a re-verification against
@@ -1343,21 +1399,21 @@ runs:
           if [ -n "$line" ]; then
             ARGS+=("$line")
           fi
-        done < <(node "${{ github.action_path }}/../scripts/resolve-plan.js" --secret-header-args)
+        done < <(PATH="$ACTION_PATH" node "${{ github.action_path }}/../scripts/resolve-plan.js" --secret-header-args)
 
         # The caller's own prompt, which the first verification also carried,
         # plus what the fix round says it repaired. Without the second half the
         # run reads a repository that predates the fixes and reports them as
         # unfixed; without the first it answers a narrower question than the
         # verification it is repeating.
-        node "${{ github.action_path }}/../scripts/build-reverify-prompt.js" \
+        PATH="$ACTION_PATH" node "${{ github.action_path }}/../scripts/build-reverify-prompt.js" \
           .ironbee/fix-summary.txt .ironbee/reverify-prompt.txt || true
         if [ -s .ironbee/reverify-prompt.txt ]; then
           ARGS+=("--prompt-file" ".ironbee/reverify-prompt.txt")
         fi
 
         set +e
-        ironbee verify run web "${ARGS[@]}" > .ironbee/raw-output.txt
+        PATH="$ACTION_PATH" ironbee verify run web "${ARGS[@]}" > .ironbee/raw-output.txt
         EXIT_CODE=$?
         set -e
 
@@ -1372,7 +1428,10 @@ runs:
       if: steps.platform-reverify.conclusion == 'success'
       shell: bash
       working-directory: ${{ inputs.working_directory }}
+      env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         node "${{ github.action_path }}/../scripts/read-job.js" \
           .ironbee/artifacts/job.json "${{ steps.plan.outputs.console_url }}"
 
@@ -1391,7 +1450,10 @@ runs:
       if: always() && steps.plan.outputs.mode == 'local'
       shell: bash
       working-directory: ${{ inputs.working_directory }}
+      env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         STATUS="unknown"
         SESSION_ID=""
 
@@ -1501,9 +1563,11 @@ runs:
       shell: bash
       working-directory: ${{ inputs.working_directory }}
       env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
         # Through the environment: it is the service's text, not this file's.
         FAILURE_MESSAGE: ${{ steps.job.outputs.failure_message }}
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         BODY_FILE="$(pwd)/.ironbee/report.md"
         mkdir -p .ironbee
 
@@ -1538,6 +1602,7 @@ runs:
         (github.event_name == 'pull_request' || github.event_name == 'issue_comment')
       shell: bash
       env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
         GH_HOST: ${{ steps.github-host.outputs.host }}
         GH_TOKEN: ${{ inputs.github_token }}
         GH_ENTERPRISE_TOKEN: ${{ inputs.github_token }}
@@ -1547,6 +1612,7 @@ runs:
         PLATFORM_PUBLISHES: ${{ steps.job-reverified.outputs.platform_publishes || steps.job.outputs.platform_publishes }}
         FIX_REFUSED: ${{ steps.plan.outputs.fix_refused }}
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         # The platform writes this run on the pull request itself (a check,
         # inline comments, a summary), so a comment from here would be a second
         # summary. An older report comment is not updated either.
@@ -1605,8 +1671,10 @@ runs:
       shell: bash
       working-directory: ${{ inputs.working_directory }}
       env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
         HEAD_REF: ${{ github.event.pull_request.head.ref || steps.comment-pr.outputs.head_ref }}
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         # The paths the fix touched and nothing else: what an install or a build
         # left in the tree is not a fix. The index is emptied first, so nothing
         # the agent staged itself comes along.
@@ -1668,12 +1736,14 @@ runs:
       shell: bash
       working-directory: ${{ inputs.working_directory }}
       env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
         GH_HOST: ${{ steps.github-host.outputs.host }}
         GH_TOKEN: ${{ inputs.github_token }}
         GH_ENTERPRISE_TOKEN: ${{ inputs.github_token }}
         BODY_FILE: ${{ steps.report.outputs.body_file }}
         REF_NAME: ${{ github.ref_name }}
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         ORIGINAL_SHA="${{ github.sha }}"
 
         # Nothing to open a PR for when neither the agent nor the fix round
@@ -1817,9 +1887,11 @@ runs:
       if: always() && steps.plan.outputs.mode != ''
       shell: bash
       env:
+        NODE_BIN: ${{ steps.node.outputs.bin }}
         MODE: ${{ steps.plan.outputs.mode }}
         PLATFORM_CODE: ${{ steps.platform-reverify.outputs.exit_code || steps.platform-verify.outputs.exit_code }}
         PLATFORM_VERDICT: ${{ steps.job-reverified.outputs.verdict || steps.job.outputs.verdict }}
         LOCAL_VERDICT: ${{ steps.verdict.outputs.status }}
       run: |
+        export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"
         node "${{ github.action_path }}/../scripts/gate.js"

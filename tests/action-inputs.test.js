@@ -403,9 +403,10 @@ test('action.yml: neither outcome path stages anything but what the fix touched'
 
 /**
  * A piece of a step's script, from `from` up to `to` (or the end), with its
- * expressions replaced by `values`, run by bash as GitHub runs it.
+ * expressions replaced by `values` and `after` run behind it, run by bash as
+ * GitHub runs it.
  */
-function runPiece(name, from, to, values, cwd, env) {
+function runPiece(name, from, to, values, cwd, env, after = '') {
   const body = step(name);
   const script = body.slice(body.indexOf('run: |'));
   const start = script.indexOf(from);
@@ -415,7 +416,7 @@ function runPiece(name, from, to, values, cwd, env) {
   const text = script.slice(start, end).replace(/\$\{\{ ([^}]+?) \}\}/g, (match, expression) => {
     assert.ok(expression in values, `no value for ${expression}`);
     return values[expression];
-  });
+  }) + (after ? `\n${after}\n` : '');
   return execFileSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', text], {
     cwd,
     encoding: 'utf8',
@@ -774,7 +775,7 @@ test('action.yml: every step that calls gh names the host and hands the token as
   assert.deepEqual(missing, []);
 });
 
-test('action.yml: the host is read unconditionally, once Node is set up and before any gh step', () => {
+test('action.yml: the host is read unconditionally, once Node is found and before any gh step', () => {
   const names = STEPS.map((s) => s.name);
   const at = names.indexOf('Read the GitHub host');
   assert.notEqual(at, -1);
@@ -782,8 +783,8 @@ test('action.yml: the host is read unconditionally, once Node is set up and befo
   assert.match(hostHeader, /\n\s+id: github-host\n/);
   assert.doesNotMatch(hostHeader, /\n\s+if:/);
   assert.match(hostHeader, /\n\s+SERVER_URL: \$\{\{ github\.server_url \}\}$/);
-  assert.match(script, /run: node "\$\{\{ github\.action_path \}\}\/scripts\/github-host\.js"/);
-  assert.ok(names.indexOf('Setup Node.js') < at);
+  assert.match(script, /\n\s+node "\$\{\{ github\.action_path \}\}\/scripts\/github-host\.js"/);
+  assert.ok(names.indexOf('Find the Node.js the action runs on') < at);
   assert.ok(at < STEPS.findIndex((s) => callsGh(s.script)));
   assert.equal(names.filter((name) => name === 'Read the GitHub host').length, 1);
 });
@@ -896,33 +897,50 @@ function checkoutFarBehindMain(cloneArgs = ['--no-single-branch']) {
   return { dir, forkPoint };
 }
 
+/** The history step on a runner of `environment` (`github-hosted`, `self-hosted`, or none). */
+function fetchHistory(dir, environment, env = {}) {
+  runPiece('Fetch git history for diff', 'FILTERED=false', null, {}, dir, {
+    BASE_REF: 'main',
+    RUNNER_ENVIRONMENT: environment,
+    ...env,
+  });
+}
+
+const RUNNERS = ['github-hosted', 'self-hosted'];
+
 // A depth of 50 after the unshallow made the checkout shallow again, and a main
 // that moved further than that hid the merge base the diff is measured from.
 test('fetch: a base branch far ahead of the fork still has its merge base', () => {
-  const { dir, forkPoint } = checkoutFarBehindMain();
-  runPiece('Fetch git history for diff', 'git fetch --unshallow', null, {}, dir, { BASE_REF: 'main' });
+  for (const runner of RUNNERS) {
+    const { dir, forkPoint } = checkoutFarBehindMain();
+    fetchHistory(dir, runner);
 
-  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
-  assert.equal(git('rev-parse', '--is-shallow-repository'), 'false');
-  assert.equal(git('merge-base', 'HEAD', 'origin/main'), forkPoint);
+    const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+    assert.equal(git('rev-parse', '--is-shallow-repository'), 'false', runner);
+    assert.equal(git('merge-base', 'HEAD', 'origin/main'), forkPoint, runner);
+  }
 });
 
 // A single-branch checkout's refspec covers its own branch alone, so a fetch
 // that named no destination left origin/<base> missing.
 test('fetch: a single-branch checkout ends with origin/<base>', () => {
-  const { dir, forkPoint } = checkoutFarBehindMain(['--single-branch']);
-  runPiece('Fetch git history for diff', 'git fetch --unshallow', null, {}, dir, { BASE_REF: 'main' });
+  for (const runner of RUNNERS) {
+    const { dir, forkPoint } = checkoutFarBehindMain(['--single-branch']);
+    fetchHistory(dir, runner);
 
-  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
-  assert.match(git('rev-parse', '--verify', 'refs/remotes/origin/main'), /^[0-9a-f]{40,64}$/);
-  assert.equal(git('merge-base', 'HEAD', 'origin/main'), forkPoint);
+    const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+    assert.match(git('rev-parse', '--verify', 'refs/remotes/origin/main'), /^[0-9a-f]{40,64}$/, runner);
+    assert.equal(git('merge-base', 'HEAD', 'origin/main'), forkPoint, runner);
+  }
 });
 
 /**
  * A one-commit-deep checkout of `feature`, from an upstream that serves a
- * filtered fetch as GitHub does. `app.txt` changed in every commit.
+ * filtered fetch as GitHub does. `app.txt` changed in every commit. With
+ * `partial`, the checkout itself is a partial clone; with `refuse`, the
+ * upstream then refuses `blob:none`, as a server that offers filters may.
  */
-function checkoutWithContents() {
+function checkoutWithContents({ partial = false, refuse = false } = {}) {
   const upstream = fs.mkdtempSync(path.join(os.tmpdir(), 'upstream-'));
   const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: upstream, encoding: 'utf8' }).trim();
   const commit = (text) => {
@@ -934,34 +952,101 @@ function checkoutWithContents() {
   git('config', 'uploadpack.allowFilter', 'true');
   git('config', 'uploadpack.allowAnySHA1InWant', 'true');
   commit('fork point');
+  const forkPoint = git('rev-parse', 'HEAD');
   git('checkout', '-q', '-b', 'feature');
   commit('feature 1');
   commit('feature 2');
   git('checkout', '-q', 'main');
   commit('main 1');
   const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'checkout-')), 'repo');
-  execFileSync('git', ['clone', '-q', '--depth', '1', '--no-single-branch', '--branch', 'feature', `file://${upstream}`, dir]);
-  return dir;
+  execFileSync('git', ['clone', '-q', '--depth', '1', ...(partial ? ['--filter=blob:none'] : []), '--no-single-branch', '--branch', 'feature', `file://${upstream}`, dir]);
+  if (refuse) {
+    git('config', 'uploadpackfilter.blob:none.allow', 'false');
+  }
+  return { dir, forkPoint };
+}
+
+/** The checkout's own config file, as git keeps it. */
+function configOf(dir) {
+  return fs.readFileSync(path.join(dir, '.git', 'config'), 'utf8');
+}
+
+/** Objects the history lacks, as `?<id>` lines. */
+function missingObjects(dir) {
+  return execFileSync('git', ['rev-list', '--objects', '--missing=print', 'HEAD', 'origin/main'], { cwd: dir, encoding: 'utf8' })
+    .split('\n').filter((line) => line.startsWith('?'));
 }
 
 // The whole history of a large repository is hundreds of megabytes of file
-// contents the run never reads. The commits and trees alone answer whether two
-// commits differ, and a diff fetches the contents it shows.
-test('fetch: the history comes without file contents, and a diff fetches the ones it reads', () => {
-  const dir = checkoutWithContents();
-  runPiece('Fetch git history for diff', 'git fetch --unshallow', null, {}, dir, { BASE_REF: 'main' });
+// contents the run never reads. On a GitHub-hosted runner the checkout dies
+// with the job, so the filter git keeps in its config goes with it.
+test('fetch: on a GitHub-hosted runner the history comes without file contents, and a diff fetches the ones it reads', () => {
+  const { dir, forkPoint } = checkoutWithContents();
+  fetchHistory(dir, 'github-hosted');
 
   const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
   assert.equal(git('rev-parse', '--is-shallow-repository'), 'false');
-  assert.match(git('rev-list', '--objects', '--missing=print', 'HEAD', 'origin/main'), /^\?[0-9a-f]{40,64}$/m);
+  assert.notDeepEqual(missingObjects(dir), []);
+  assert.equal(git('config', '--get', 'remote.origin.partialclonefilter'), 'blob:none');
 
-  // With nowhere to fetch from, a fetch would fail the command (128).
-  const offline = spawnSync('git', ['-c', 'remote.origin.url=file:///nowhere', 'diff', '--quiet', 'HEAD~2', 'HEAD'], { cwd: dir });
-  assert.equal(offline.status, 1);
+  // Origin unreachable: the commits and the trees are all here, the contents
+  // are not. Every git answers these alike; a porcelain diff of two commits
+  // reads the contents on some and not on others.
+  const url = git('config', '--get', 'remote.origin.url');
+  git('config', 'remote.origin.url', `file://${path.join(os.tmpdir(), 'nowhere-at-all')}`);
+  assert.equal(git('merge-base', 'HEAD', 'origin/main'), forkPoint);
+  assert.equal(spawnSync('git', ['diff-tree', '--quiet', 'HEAD~2', 'HEAD'], { cwd: dir }).status, 1);
+  assert.notEqual(spawnSync('git', ['show', 'HEAD~2:app.txt'], { cwd: dir }).status, 0);
+  git('config', 'remote.origin.url', url);
 
   const diff = git('diff', 'origin/main...HEAD');
   assert.match(diff, /^-fork point$/m);
   assert.match(diff, /^\+feature 2$/m);
+});
+
+// A self-hosted runner keeps its checkout for the next workflow, and a filter
+// left in its config would make every later fetch there a filtered one.
+test('fetch: anywhere but a GitHub-hosted runner the history comes whole, and the config is untouched', () => {
+  for (const runner of ['self-hosted', '']) {
+    const { dir, forkPoint } = checkoutWithContents();
+    const before = configOf(dir);
+    fetchHistory(dir, runner);
+
+    const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+    assert.equal(git('rev-parse', '--is-shallow-repository'), 'false', runner);
+    assert.equal(git('merge-base', 'HEAD', 'origin/main'), forkPoint, runner);
+    assert.deepEqual(missingObjects(dir), [], runner);
+    assert.equal(configOf(dir), before, runner);
+  }
+});
+
+// Git writes the filter into the config before it connects. Left there after a
+// refusal, it made the plain fetch and the base fetch filtered too, and both
+// failed: the checkout stayed one commit deep.
+test('fetch: a filtered fetch that fails leaves no setting behind, and the history still comes whole', () => {
+  const { dir, forkPoint } = checkoutWithContents({ refuse: true });
+  const before = configOf(dir);
+  fetchHistory(dir, 'github-hosted');
+
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+  assert.equal(configOf(dir), before);
+  assert.equal(git('rev-parse', '--is-shallow-repository'), 'false');
+  assert.equal(git('merge-base', 'HEAD', 'origin/main'), forkPoint);
+  assert.deepEqual(missingObjects(dir), []);
+});
+
+// A job that checked out with a filter of its own needs it: without it, the
+// contents it left out could never be fetched. Whatever the fetch does, the
+// settings stay as they were.
+test('fetch: a checkout that was a partial clone keeps its settings, the fetch succeeding or not', () => {
+  for (const [runner, refuse] of [['github-hosted', false], ['self-hosted', false], ['github-hosted', true]]) {
+    const { dir } = checkoutWithContents({ partial: true, refuse });
+    const before = configOf(dir);
+    assert.match(before, /promisor = true/);
+    fetchHistory(dir, runner);
+
+    assert.equal(configOf(dir), before, `${runner}${refuse ? ', refused' : ''}`);
+  }
 });
 
 // A git that predates the filter refuses the option. The history still arrives.
@@ -977,52 +1062,262 @@ test('fetch: a git without the filter takes the whole history', () => {
     `exec "${real}" "$@"`,
     '',
   ].join('\n'), { mode: 0o755 });
-  runPiece('Fetch git history for diff', 'git fetch --unshallow', null, {}, dir, {
-    BASE_REF: 'main',
-    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
-  });
+  fetchHistory(dir, 'github-hosted', { PATH: `${bin}${path.delimiter}${process.env.PATH}` });
 
   const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
   assert.equal(git('rev-parse', '--is-shallow-repository'), 'false');
   assert.equal(git('merge-base', 'HEAD', 'origin/main'), forkPoint);
 });
 
-// ─── The job's Node.js ───────────────────────────────────────────────────────
 
-/** What the lookup answers when `node` prints `printed` (or fails, for null). */
-function nodeFound(printed) {
-  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'node-'));
-  fs.writeFileSync(
-    path.join(bin, 'node'),
-    `#!/bin/bash\n${printed === null ? 'exit 127' : `echo "${printed}"`}\n`,
-    { mode: 0o755 },
-  );
-  const output = path.join(bin, 'output');
-  fs.writeFileSync(output, '');
-  runPiece("Find the job's Node.js", 'MAJOR=', null, {}, bin, {
-    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
-    GITHUB_OUTPUT: output,
-  });
-  return fs.readFileSync(output, 'utf8').trim();
+// Whether the push's base is a rewrite of the commit, asked of a history without
+// file contents: git compares the trees, and fetches nothing to answer.
+test('plan: a rewritten base is told from a changed one by the trees alone, fetching no file contents', () => {
+  const { dir } = checkoutWithContents();
+  fetchHistory(dir, 'github-hosted');
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: dir, encoding: 'utf8' }).trim();
+  const sameTree = git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'the same tree, rewritten');
+  const missing = missingObjects(dir).length;
+  assert.ok(missing > 0);
+
+  const answer = (before) => runPiece(
+    'Resolve the verification plan', 'BASE_USABLE=false', 'export BASE_USABLE BASE_EMPTY', {}, dir,
+    { BEFORE_SHA: before, COMMIT_SHA: sameTree }, 'echo "$BASE_USABLE $BASE_EMPTY"',
+  ).trim();
+  assert.equal(answer(git('rev-parse', 'HEAD')), 'true true');
+  assert.equal(answer(git('rev-parse', 'HEAD~2')), 'true false');
+  // A first push and a commit that is gone never reach the comparison.
+  assert.equal(answer('0'.repeat(40)), 'false false');
+  assert.equal(answer('deadbeef'.repeat(5)), 'false false');
+  assert.equal(answer(''), 'false false');
+
+  assert.equal(missingObjects(dir).length, missing);
+});
+
+// ─── The Node.js the action runs on ──────────────────────────────────────────
+//
+// setup-node writes its directory to the job's PATH, and every later step of
+// the job, the user's own included, would run on it. The action's Node.js goes
+// first on its own steps' PATH alone, and the application's commands keep the
+// job's.
+
+const ACTION_EXPORT = 'export PATH="${NODE_BIN:+$NODE_BIN:}$PATH"';
+const ACTION_PATH = 'ACTION_PATH="${NODE_BIN:+$NODE_BIN:}$PATH"';
+const NODE_BIN_ENV = 'NODE_BIN: ${{ steps.node.outputs.bin }}';
+
+/**
+ * Where a script calls one of the action's own tools (`node`, `npm`, `npx`,
+ * `ironbee`, `claude`) as a command: each call's line, its offset in the
+ * script, and the assignments written before it.
+ */
+function actionCalls(script) {
+  const pattern = /(?:^|[;&|(!]|\brun:|\b(?:then|do|else)\b)[ \t]*((?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s"';&|()]*)[ \t]+)*)(node|npm|npx|ironbee|claude)(?=[ \t)]|$)/gm;
+  const calls = [];
+  let offset = 0;
+  for (const line of script.split('\n')) {
+    if (!line.trim().startsWith('#')) {
+      for (const match of line.matchAll(pattern)) {
+        calls.push({ line: line.trim(), at: offset + match.index, assignments: match[1] });
+      }
+    }
+    offset += line.length + 1;
+  }
+  return calls;
 }
 
-// A Node.js set up here goes first on the PATH for the rest of the job, so the
-// application's own commands would run on it and not on the one the workflow
-// chose. The CLI needs 22: a job that has it keeps its own.
-test("action.yml: the job's Node.js is kept when the CLI can run on it", () => {
-  assert.equal(nodeFound('22'), 'found=true');
-  assert.equal(nodeFound('24'), 'found=true');
-  assert.equal(nodeFound('20'), 'found=false');
-  assert.equal(nodeFound('not a version'), 'found=false');
-  assert.equal(nodeFound(null), 'found=false');
+test("action.yml: nothing in the action writes a Node.js to the job's PATH", () => {
+  const ghes = fs.readFileSync(path.join(ROOT, 'ghes', 'action.yml'), 'utf8');
+  for (const [name, text] of [['action.yml', ACTION], ['ghes/action.yml', ghes]]) {
+    assert.doesNotMatch(text, /actions\/setup-node/, name);
+    assert.doesNotMatch(text, /GITHUB_PATH/, name);
+  }
+});
 
+test('action.yml: the Node.js is found once, whatever the run, before any step runs it', () => {
   const names = STEPS.map((s) => s.name);
-  const lookup = names.indexOf("Find the job's Node.js");
-  const setup = names.indexOf('Setup Node.js');
-  assert.notEqual(lookup, -1);
-  assert.equal(setup, lookup + 1);
-  assert.match(STEPS[lookup].header, /\n\s+id: node\n/);
-  const setupStep = step('Setup Node.js');
-  assert.match(setupStep, /\n\s+if: steps\.node\.outputs\.found != 'true'\n/);
-  assert.match(setupStep, /\n\s+node-version: '22'\n/);
+  const at = names.indexOf('Find the Node.js the action runs on');
+  assert.equal(at, names.indexOf('Fetch git history for diff') + 1);
+  assert.match(STEPS[at].header, /\n\s+id: node\n/);
+  assert.doesNotMatch(STEPS[at].header, /\n\s+if:/);
+  assert.match(STEPS[at].script, /run: bash "\$\{\{ github\.action_path \}\}\/scripts\/find-node\.sh"$/);
+  assert.ok(at < STEPS.findIndex((s) => actionCalls(s.script).length > 0));
+});
+
+// A step that calls one without the action's Node.js first runs it on the
+// job's, or finds none: this fails before any such step ships.
+test("action.yml: every call of node, npm, npx, ironbee or claude runs with the action's Node.js first", () => {
+  const callers = STEPS.filter((s) => actionCalls(s.script).length > 0);
+  assert.ok(callers.length >= 20, `only ${String(callers.length)} steps found — the detector broke`);
+  const unprotected = [];
+  for (const s of callers) {
+    if (!s.header.split('\n').map((line) => line.trim()).includes(NODE_BIN_ENV)) {
+      unprotected.push(`${s.name}: no ${NODE_BIN_ENV}`);
+    }
+    const exported = s.script.indexOf(ACTION_EXPORT);
+    const named = s.script.indexOf(ACTION_PATH);
+    for (const call of actionCalls(s.script)) {
+      const byExport = exported !== -1 && exported < call.at;
+      const byName = named !== -1 && named < call.at && call.assignments.includes('PATH="$ACTION_PATH"');
+      if (!byExport && !byName) {
+        unprotected.push(`${s.name}: ${call.line}`);
+      }
+    }
+  }
+  assert.deepEqual(unprotected, []);
+});
+
+test("action.yml: the application's commands keep the job's PATH", () => {
+  const runners = STEPS.filter((s) => /bash -c "\$APP_/.test(s.script));
+  assert.deepEqual(runners.map((s) => s.name), ['Start the application', 'Re-verify after the fix', "Collect the application's own logs"]);
+  for (const s of runners) {
+    assert.doesNotMatch(s.script, /^\s*export PATH=/m, s.name);
+    for (const line of s.script.split('\n').filter((candidate) => /bash -c "\$APP_/.test(candidate))) {
+      assert.doesNotMatch(line, /PATH=/, `${s.name}: ${line.trim()}`);
+    }
+  }
+});
+
+/** `text` as one single-quoted shell word. */
+const quote = (text) => `'${String(text).replace(/'/g, "'\\''")}'`;
+
+/**
+ * A job on a Node.js of its own (or none, with `withoutNode`), and the
+ * action's Node.js beside it: stub `node`, `npm` and `npx` in each, and the
+ * action's `ironbee`, each writing `<whose> <name>` to one log. The action's
+ * `node` then runs the real one, so its scripts still run. The job's PATH
+ * holds only links to the system tools besides, never a Node.js of the machine
+ * running these tests.
+ */
+function nodeWorld({ withoutNode = false } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'node world '));
+  const log = path.join(root, 'calls.log');
+  fs.writeFileSync(log, '');
+  const stub = (dir, whose, name, rest = '') => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, name), `#!/bin/sh\necho "${whose} ${name}" >> ${quote(log)}\n${rest}`, { mode: 0o755 });
+  };
+  const jobBin = path.join(root, 'job bin');
+  fs.mkdirSync(jobBin);
+  if (!withoutNode) {
+    for (const name of ['node', 'npm', 'npx']) {
+      stub(jobBin, 'job', name);
+    }
+  }
+  const actionBin = path.join(root, 'action bin');
+  stub(actionBin, 'action', 'node', `exec ${quote(process.execPath)} "$@"\n`);
+  for (const name of ['npm', 'npx']) {
+    stub(actionBin, 'action', name);
+  }
+  stub(actionBin, 'action', 'ironbee', 'node -e 0\n');
+  const tools = path.join(root, 'tools');
+  fs.mkdirSync(tools);
+  for (const name of ['bash', 'sh', 'mkdir', 'nohup', 'cat', 'sleep', 'grep', 'rm', 'which']) {
+    const found = spawnSync('bash', ['-c', `command -v ${name}`], { encoding: 'utf8' }).stdout.trim();
+    if (found.startsWith('/')) {
+      fs.symlinkSync(found, path.join(tools, name));
+    }
+  }
+  const work = path.join(root, 'checkout');
+  fs.mkdirSync(path.join(work, '.ironbee', 'artifacts'), { recursive: true });
+  return {
+    log,
+    work,
+    // What every step sees: the action never changes it.
+    jobPath: [jobBin, tools].join(path.delimiter),
+    // A step's runner files, never the ones of the process running these tests.
+    env: { NODE_BIN: actionBin, GITHUB_OUTPUT: path.join(root, 'step-output'), GITHUB_PATH: path.join(root, 'step-path') },
+    calls: () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean),
+  };
+}
+
+/** Waits for what a backgrounded command writes. */
+function waitFor(condition) {
+  const until = Date.now() + 10000;
+  while (!condition()) {
+    if (Date.now() > until) {
+      assert.fail('timed out waiting for the background command');
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+}
+
+test("start: the application's commands run on the job's own Node.js", () => {
+  const w = nodeWorld();
+  runPiece('Start the application', 'mkdir -p .ironbee/artifacts', null, {}, w.work, {
+    ...w.env,
+    PATH: w.jobPath,
+    APP_INSTALL_COMMAND: 'npm ci',
+    APP_BUILD_COMMAND: 'npx build',
+    APP_START_COMMAND: 'node server.js',
+  });
+  waitFor(() => w.calls().includes('job node'));
+  assert.deepEqual(w.calls(), ['job npm', 'job npx', 'job node']);
+});
+
+test("start: a job with no Node.js of its own leaves the application's commands none", () => {
+  const w = nodeWorld({ withoutNode: true });
+  runPiece('Start the application', 'mkdir -p .ironbee/artifacts', null, {}, w.work, {
+    ...w.env,
+    PATH: w.jobPath,
+    APP_BUILD_COMMAND: `for name in node npm npx; do command -v "$name" || echo "no $name"; done >> ${quote(w.log)}`,
+    APP_START_COMMAND: 'true',
+  });
+  assert.deepEqual(w.calls(), ['no node', 'no npm', 'no npx']);
+});
+
+// One step runs both: the restart is the application's, and the CLI with the
+// scripts around it are the action's.
+test("re-verify: the restart runs on the job's own Node.js, the action's own calls on the action's", () => {
+  const w = nodeWorld();
+  runPiece('Re-verify after the fix', 'if [ -n "$API_URL_OVERRIDE" ]', null, { 'github.action_path': ROOT }, w.work, {
+    ...w.env,
+    PATH: w.jobPath,
+    API_URL_OVERRIDE: '',
+    CLI_ARGS: '--port\n3000',
+    INPUT_APP_SECRET_HEADERS: '',
+    USER_PROMPT: '',
+    APP_RESTART_COMMAND: 'node migrate.js && npm run build',
+  });
+  assert.deepEqual(w.calls(), [
+    'job node', 'job npm', // the restart
+    'action node', 'action node', // the secret headers and the re-verification prompt
+    'action ironbee', 'action node', // the CLI, and the Node.js it finds
+  ]);
+});
+
+test("logs: the application's logs command runs on the job's own Node.js", () => {
+  const w = nodeWorld();
+  runPiece("Collect the application's own logs", 'mkdir -p .ironbee/artifacts', null, {}, w.work, {
+    ...w.env,
+    PATH: w.jobPath,
+    APP_LOGS_COMMAND: 'npm run logs',
+  });
+  assert.deepEqual(w.calls(), ['job npm']);
+});
+
+// Each of the action's own steps finds its Node.js first even where the job
+// has one, and the tools it installs run on it.
+test("action steps: the action's own calls run on its Node.js, ahead of the job's", () => {
+  const w = nodeWorld();
+  runPiece('Install IronBee CLI', ACTION_EXPORT, 'id: install-cli', { 'inputs.ironbee_cli_version': '1.2.3' }, w.work, { ...w.env, PATH: w.jobPath });
+  runPiece('Fail the job when the verification did', ACTION_EXPORT, null, { 'github.action_path': ROOT }, w.work, {
+    ...w.env,
+    PATH: w.jobPath,
+    MODE: 'local',
+    LOCAL_VERDICT: 'pass',
+  });
+  assert.deepEqual(w.calls(), ['action npm', 'action ironbee', 'action node', 'action node']);
+});
+
+// The job's own Node.js 22 or newer: the action names none, and runs on the job's.
+test("action steps: with the job's own Node.js the action's steps run on it", () => {
+  const w = nodeWorld();
+  runPiece('Fail the job when the verification did', ACTION_EXPORT, null, { 'github.action_path': ROOT }, w.work, {
+    ...w.env,
+    NODE_BIN: '',
+    PATH: w.jobPath,
+    MODE: 'local',
+    LOCAL_VERDICT: 'pass',
+  });
+  assert.deepEqual(w.calls(), ['job node']);
 });

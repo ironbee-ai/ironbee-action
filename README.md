@@ -292,7 +292,9 @@ names `v3.2.2` and uploads there. A workflow on the server that names
 `ironbee-ai/ironbee-action@v1` still runs, without the artifacts (the server
 must then still find `actions/upload-artifact@v4`, which that entry point names).
 
-- It has no hosted runners: `runs-on` names your own.
+- It has no hosted runners: `runs-on` names your own. The history the action
+  fetches comes without file contents on GitHub-hosted runners only, and a later
+  step of the same job that reads old file contents fetches them then.
 - It looks for an action on the server first. A site admin makes these available
   there, at these versions (`actions-sync` copies them with their tags; under
   GitHub Connect, the server's own older copy of an action wins until it is
@@ -301,7 +303,6 @@ must then still find `actions/upload-artifact@v4`, which that entry point names)
   | Action | Version |
   |---|---|
   | `ironbee-ai/ironbee-action` | the one your workflow names. The repository carries both entry points, so syncing it with `actions-sync` brings `ghes` along |
-  | `actions/setup-node` | `v4` |
   | `actions/cache` | `v4` |
   | `actions/upload-artifact` | `v3.2.2` |
   | `actions/checkout`, in your workflow | `v4` |
@@ -314,10 +315,10 @@ must then still find `actions/upload-artifact@v4`, which that entry point names)
   certificate, `NODE_EXTRA_CA_CERTS` naming it.
 - A runner reaches, on 443, the IronBee API and collector, the npm registry,
   Anthropic's API whenever fixing is on or the mode is local, Playwright's browser
-  download in local mode, github.com for the Node download when the job has no
-  Node.js 22 or newer, and, in platform mode
-  with the application on the runner, the verification tunnel's endpoint the API
-  gives the run.
+  download in local mode, and, in platform mode with the application on the
+  runner, the verification tunnel's endpoint the API gives the run. It reaches
+  nodejs.org as well, unless the job's own `node` is 22 or newer or the runner's
+  tool cache holds a Node.js 22.
 - The server's entry point uploads the evidence and the application log with
   `actions/upload-artifact@v3.2.2`. That version gives no address, so the report
   has no download link and `artifacts_url` stays empty: find them among the
@@ -381,9 +382,20 @@ Two ways past it:
     app_url: 'http://localhost:3000'
 ```
 
-These commands run on the job's own Node.js when it is 22 or newer, the one an
-`actions/setup-node` step before the action set up. Without one, the action sets
-up Node.js 22 for its CLI, and the commands run on that.
+The action runs on a Node.js 22 of its own and never puts it on the job's
+`PATH`. The commands it runs for the application (`app_install_command`,
+`app_build_command`, `app_start_command`, `app_restart_command` and
+`app_logs_command`) run on the job's own `PATH`, with the job's Node.js or with
+none. The job's steps after the action find the same Node.js as before it,
+whether the action passed, failed or was cancelled. When the job's own `node` is
+22 or newer, the action uses that one. Otherwise it takes the newest Node.js 22
+in the runner's tool cache, where `actions/setup-node` keeps the versions it
+installs. Failing that, it downloads the official build from nodejs.org into the
+job's temporary directory and checks it against its published SHA-256. A runner
+with none of these and no route to nodejs.org needs Node.js 22 set up before the
+action, for example with `actions/setup-node`. Claude Code on the runner, in
+local mode and in the fix round, runs the commands it chooses itself on the
+action's Node.js.
 
 ### With Custom Instructions
 

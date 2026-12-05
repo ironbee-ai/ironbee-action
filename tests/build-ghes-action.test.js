@@ -106,7 +106,7 @@ test('ghes/action.yml: every script it names resolves from ghes/', () => {
   const named = [...GHES.matchAll(/\$\{\{ github\.action_path \}\}\/([^"\s]+)/g)].map((match) => match[1]);
   assert.ok(named.length > 20, `only ${String(named.length)} script paths found`);
   for (const relative of new Set(named)) {
-    assert.match(relative, /^\.\.\/scripts\/[a-z-]+\.js$/, relative);
+    assert.match(relative, /^\.\.\/scripts\/[a-z-]+\.(js|sh)$/, relative);
     assert.ok(fs.existsSync(path.join(ROOT, 'ghes', relative)), relative);
   }
   assert.equal(GHES.split('github.action_path').length - 1, named.length);
