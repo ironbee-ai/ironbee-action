@@ -177,8 +177,9 @@ test('action.yml: neither outcome path ships a fix the re-verification rejected'
     assert.notEqual(start, -1, `${step} not found`);
     const condition = ACTION.slice(start, ACTION.indexOf('shell:', start));
 
-    assert.match(condition, /job-reverified\.outputs\.verdict != 'fail'/, step);
-    assert.match(condition, /verdict\.outputs\.status != 'fail'/, step);
+    assert.match(condition, /steps\.job-reverified\.outputs\.verdict == 'pass'/, step);
+    assert.match(condition, /steps\.verdict\.outputs\.status == 'pass'/, step);
+    assert.doesNotMatch(condition, /!= 'fail'/, step);
   }
 });
 
@@ -405,7 +406,7 @@ test('action.yml: neither outcome path stages anything but what the fix touched'
   for (const name of ['Commit the fixes to the pull request branch', 'Create fix PR']) {
     assert.match(
       header(name),
-      /\(steps\.platform-fix\.outputs\.fixed == 'true' \|\| steps\.claude-verify\.outputs\.fixed == 'true'\)/,
+      /\(\(steps\.platform-fix\.outputs\.fixed == 'true' && [^\n]+\) \|\|\n\s+\(steps\.claude-verify\.outputs\.fixed == 'true' && [^\n]+\)\)/,
       name,
     );
     const body = step(name);
@@ -1890,4 +1891,179 @@ test('action.yml: the fix round\'s prompt knows what was verified', () => {
   assert.match(header('Configure IronBee'), /\n\s+VERIFICATION_TYPE: \$\{\{ steps\.plan\.outputs\.verification_type \}\}\n/);
   assert.match(header('Build verification prompt'), /\n\s+VERIFICATION_TYPE: \$\{\{ steps\.plan\.outputs\.verification_type \}\}\n/);
   assert.match(header('Check the deployment is reachable'), /\n\s+VERIFICATION_TYPE: \$\{\{ steps\.plan\.outputs\.verification_type \}\}\n/);
+});
+
+// ─── A fix is kept only when the verification after it passed ────────────────
+
+/**
+ * Evaluates the subset of the expression language the outcome steps' `if:`
+ * use: `always()`, `==`, `!=`, `&&`, `||`, parentheses, single-quoted strings
+ * and context paths. A path `values` does not name is the empty string.
+ */
+function evaluate(expression, values) {
+  const tokens = expression.match(/always\(\)|'(?:[^']|'')*'|&&|\|\||==|!=|\(|\)|[A-Za-z_][\w.-]*/g);
+  let at = 0;
+  const peek = () => tokens[at];
+  const take = () => tokens[at++];
+  const operand = () => {
+    const token = take();
+    if (token === 'always()') {
+      return true;
+    }
+    if (token === '(') {
+      const value = or();
+      assert.equal(take(), ')');
+      return value;
+    }
+    if (token.startsWith("'")) {
+      return token.slice(1, -1).replace(/''/g, "'");
+    }
+    return Object.prototype.hasOwnProperty.call(values, token) ? values[token] : '';
+  };
+  const comparison = () => {
+    const left = operand();
+    if (peek() === '==' || peek() === '!=') {
+      const operator = take();
+      const right = operand();
+      // The language compares strings without case.
+      const equal = String(left).toLowerCase() === String(right).toLowerCase();
+      return operator === '==' ? equal : !equal;
+    }
+    return left;
+  };
+  const and = () => {
+    let value = comparison();
+    while (peek() === '&&') {
+      take();
+      const right = comparison();
+      value = Boolean(value) && Boolean(right);
+    }
+    return value;
+  };
+  function or() {
+    let value = and();
+    while (peek() === '||') {
+      take();
+      const right = and();
+      value = Boolean(value) || Boolean(right);
+    }
+    return value;
+  }
+  const result = or();
+  assert.equal(at, tokens.length, `unparsed: ${tokens.slice(at).join(' ')}`);
+  return Boolean(result);
+}
+
+/** A step's `if:` (a folded block), as one expression. */
+function conditionOf(name) {
+  const text = header(name);
+  return text.slice(text.indexOf('if: >-') + 'if: >-'.length, text.indexOf('\n      shell:')).replace(/\s+/g, ' ').trim();
+}
+
+test('evaluator: reads the expressions it is used on', () => {
+  assert.equal(evaluate("always() && a == 'x' && (b != '' || c == 'y')", { a: 'x', c: 'y' }), true);
+  assert.equal(evaluate("a == 'x' && b == 'y' || c == 'z'", { c: 'z' }), true);
+  assert.equal(evaluate("a == 'x' && (b == 'y' || c == 'z')", { c: 'z' }), false);
+});
+
+/** A run whose fix round ran on `engine`, with what came after it. */
+function fixedRun(engine, after, extra = {}) {
+  const common = {
+    'steps.plan.outputs.mode': engine,
+    'steps.plan.outputs.can_fix': 'true',
+    'github.event.pull_request.head.repo.full_name': 'acme/shop',
+    'github.event.pull_request.base.repo.full_name': 'acme/shop',
+  };
+  return engine === 'platform'
+    ? { ...common, 'steps.platform-fix.outputs.fixed': 'true', 'steps.plan.outputs.needs_app': 'true', 'steps.job-reverified.outputs.verdict': after, ...extra }
+    : { ...common, 'steps.claude-verify.outputs.fixed': 'true', 'steps.verdict.outputs.status': after, ...extra };
+}
+
+test('outcome: a fix lands only when the verification after it passed, on either engine', () => {
+  for (const [name, event] of [['Commit the fixes to the pull request branch', 'pull_request'], ['Create fix PR', 'push']]) {
+    const condition = conditionOf(name);
+    for (const engine of ['platform', 'local']) {
+      assert.equal(evaluate(condition, { ...fixedRun(engine, 'pass'), 'github.event_name': event }), true, `${name} ${engine} pass`);
+      for (const after of ['not_applicable', 'fail', 'unknown', '']) {
+        assert.equal(evaluate(condition, { ...fixedRun(engine, after), 'github.event_name': event }), false, `${name} ${engine} ${after || 'none'}`);
+      }
+    }
+    // A deployed URL cannot be verified again after the fix: its fix lands as
+    // it always did, and the gate reads the first verdict.
+    assert.equal(evaluate(condition, {
+      ...fixedRun('platform', '', { 'steps.plan.outputs.needs_app': 'false' }), 'github.event_name': event,
+    }), true, `${name} deployed URL`);
+    // No fix, nothing to land.
+    assert.equal(evaluate(condition, {
+      ...fixedRun('platform', 'pass', { 'steps.platform-fix.outputs.fixed': 'false' }), 'github.event_name': event,
+    }), false, `${name} no fix`);
+  }
+});
+
+/** What `FIX_APPLIED` evaluates to for `values`. */
+function fixApplied(values) {
+  const gate = STEPS[STEPS.length - 1];
+  const expression = gate.header.match(/FIX_APPLIED: \$\{\{ (.*) \}\}/)[1];
+  // `x && 'true' || 'false'` is the language's conditional: a truthy test gives 'true'.
+  assert.match(expression, / && 'true' \|\| 'false'$/);
+  return evaluate(expression.replace(/ && 'true' \|\| 'false'$/, ''), values) ? 'true' : 'false';
+}
+
+test('action.yml: the gate knows whether a fix was applied, counted where fixing is on', () => {
+  const gate = STEPS[STEPS.length - 1];
+  assert.match(gate.header, /\n\s+FIX_APPLIED: \$\{\{ steps\.plan\.outputs\.can_fix == 'true' && \(steps\.platform-fix\.outputs\.fixed == 'true' \|\| steps\.claude-verify\.outputs\.fixed == 'true'\) && 'true' \|\| 'false' \}\}/);
+  assert.equal(fixApplied({ 'steps.plan.outputs.can_fix': 'true', 'steps.platform-fix.outputs.fixed': 'true' }), 'true');
+  assert.equal(fixApplied({ 'steps.plan.outputs.can_fix': 'true', 'steps.claude-verify.outputs.fixed': 'true' }), 'true');
+  assert.equal(fixApplied({ 'steps.plan.outputs.can_fix': 'true' }), 'false');
+  // Verify only: files the local agent changed are no fix, and nothing is kept.
+  assert.equal(fixApplied({ 'steps.plan.outputs.can_fix': 'false', 'steps.claude-verify.outputs.fixed': 'true' }), 'false');
+  assert.equal(fixApplied({}), 'false');
+});
+
+// The gate and the outcome steps must count the same fixes: one the steps would
+// keep, had its verification passed, is one the gate counts, and no other.
+test('action.yml: FIX_APPLIED and the outcome steps\' guard agree on what a fix is', () => {
+  for (const [name, event] of [['Commit the fixes to the pull request branch', 'pull_request'], ['Create fix PR', 'push']]) {
+    const condition = conditionOf(name);
+    for (const canFix of ['true', 'false']) {
+      for (const platformFixed of ['true', 'false']) {
+        for (const localFixed of ['true', 'false']) {
+          const values = {
+            'steps.plan.outputs.mode': 'platform',
+            'github.event_name': event,
+            'github.event.pull_request.head.repo.full_name': 'acme/shop',
+            'github.event.pull_request.base.repo.full_name': 'acme/shop',
+            'steps.plan.outputs.needs_app': 'true',
+            // Passed, so the steps' keep clause turns on the fix alone.
+            'steps.job-reverified.outputs.verdict': 'pass',
+            'steps.verdict.outputs.status': 'pass',
+            'steps.plan.outputs.can_fix': canFix,
+            'steps.platform-fix.outputs.fixed': platformFixed,
+            'steps.claude-verify.outputs.fixed': localFixed,
+          };
+          assert.equal(fixApplied(values), String(evaluate(condition, values)), `${name} ${canFix}/${platformFixed}/${localFixed}`);
+        }
+      }
+    }
+  }
+});
+
+// Verify only, and the local agent's files changed: its final not_applicable is
+// green, and nothing lands.
+test('outcome: with fixing off a local not_applicable is green and keeps nothing', () => {
+  const values = {
+    'steps.plan.outputs.mode': 'local',
+    'github.event_name': 'pull_request',
+    'github.event.pull_request.head.repo.full_name': 'acme/shop',
+    'github.event.pull_request.base.repo.full_name': 'acme/shop',
+    'steps.plan.outputs.can_fix': 'false',
+    'steps.claude-verify.outputs.fixed': 'true',
+    'steps.verdict.outputs.status': 'not_applicable',
+  };
+  assert.equal(fixApplied(values), 'false');
+  const { gateDecision } = require('../scripts/gate.js');
+  assert.deepEqual(gateDecision({ mode: 'local', localVerdict: 'not_applicable', fixApplied: fixApplied(values) }), { ok: true, message: null });
+  for (const name of ['Commit the fixes to the pull request branch', 'Create fix PR']) {
+    assert.equal(evaluate(conditionOf(name), { ...values, 'github.event_name': name === 'Create fix PR' ? 'push' : 'pull_request' }), false, name);
+  }
 });

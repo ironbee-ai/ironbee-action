@@ -30,6 +30,17 @@ const HEADER = '## <img src="https://ironbee.ai/favicon.png" width="24" height="
 // Under the badge, so the author of the comment is not left waiting for commits.
 const FIX_OFF_NOTE = '> ℹ️ The comment asked for `--fix`, but fixing is off in this workflow: this run verified and reported, and changed nothing.';
 
+// Under a `not_applicable` badge, which passes the gate: green must not read as verified.
+const NOT_APPLICABLE_NOTE = '> ℹ️ **Nothing was verified.** The run could not verify anything, so this verdict does not say whether the change works.';
+
+/** A verdict's `reason`, a list on the platform and a string in a local verdict, as list entries. */
+function reasonsOf(reason) {
+  if (Array.isArray(reason)) {
+    return reason.filter((entry) => typeof entry === 'string' && entry.trim() !== '');
+  }
+  return typeof reason === 'string' && reason.trim() !== '' ? [reason] : [];
+}
+
 function main() {
   const fixOff = process.argv.includes('--fix-off');
   const argv = process.argv.slice(2).filter((arg) => arg !== '--fix-off');
@@ -89,6 +100,10 @@ function main() {
   // Verdict badge
   lines.push(formatBadge(finalStatus, cycles.length));
   lines.push('');
+  if (finalStatus === 'not_applicable') {
+    lines.push(NOT_APPLICABLE_NOTE);
+    lines.push('');
+  }
   if (fixOff) {
     lines.push(FIX_OFF_NOTE);
     lines.push('');
@@ -195,6 +210,10 @@ function buildPlatformReport(job, options) {
 
   lines.push(formatBadge(status, 1));
   lines.push('');
+  if (status === 'not_applicable') {
+    lines.push(NOT_APPLICABLE_NOTE);
+    lines.push('');
+  }
   if (opts.fixOff) {
     lines.push(FIX_OFF_NOTE);
     lines.push('');
@@ -217,6 +236,9 @@ function buildPlatformReport(job, options) {
   if (result && result.summary) {
     lines.push(renderSummary(result.summary));
     lines.push('');
+  }
+  if (status === 'not_applicable') {
+    lines.push(...formatList('Why', reasonsOf(result && result.reason), '-'));
   }
 
   // `checks` gets a neutral bullet, never a tick: the contract carries no
@@ -461,6 +483,15 @@ function formatCycle(num, cycle, host) {
     lines.push('');
   }
 
+  const reasons = status === 'not_applicable' ? reasonsOf(verdict.reason) : [];
+  if (reasons.length > 0) {
+    lines.push('**Why:**');
+    for (const reason of reasons) {
+      lines.push(`- ${reason}`);
+    }
+    lines.push('');
+  }
+
   if (verdict.checks && verdict.checks.length > 0) {
     lines.push('**Checks:**');
     for (const c of verdict.checks) {
@@ -494,7 +525,10 @@ function hadFixCycle(cycles) {
   return cycles.slice(0, -1).some((cycle) => cycle.verdict && cycle.verdict.status === 'fail');
 }
 
-module.exports = { buildPlatformReport, formatBadge, consoleHost, renderSummary, parseVerdicts, readSessionEvents, hadFixCycle, FIX_OFF_NOTE };
+module.exports = {
+  buildPlatformReport, formatBadge, consoleHost, renderSummary, parseVerdicts, readSessionEvents, hadFixCycle,
+  FIX_OFF_NOTE, NOT_APPLICABLE_NOTE,
+};
 
 if (require.main === module) {
   main();

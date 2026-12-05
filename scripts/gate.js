@@ -16,23 +16,37 @@
 
 'use strict';
 
-/** Verdicts that let a run through. */
+/** Verdicts that let a run through: `not_applicable` only in a run that applied no fix. */
 const PASSING_VERDICTS = ['pass', 'not_applicable'];
 
+/** Said whenever a platform run passes on `not_applicable`, so a green job that verified nothing is not silent. */
+const NOT_APPLICABLE_NOTICE = 'IronBee verified nothing in this run: the verdict is not_applicable, so the job passes. '
+  + 'See the report in the job\'s summary.';
+
 /**
- * `not_applicable` is a green light, not a missing one: the run looked and found
- * nothing its harness could verify, which is an answer. `unknown` is the absence
- * of an answer and fails, as does a verdict that never arrived.
+ * A `not_applicable` after a fix: the verification that should have shown the
+ * fix works verified nothing, so the fix is unverified and the run fails.
+ */
+const UNVERIFIED_FIX_MESSAGE = 'a fix was applied, and the verification after it verified nothing (not_applicable): the fix is unverified';
+
+/**
+ * `not_applicable` is a green light, not a missing one, in a run that applied no
+ * fix: the run looked and found nothing its harness could verify, which is an
+ * answer. After a fix it fails (see {@link gateDecision}), since the fix went
+ * unverified. `unknown` is the absence of an answer and fails, as does a
+ * verdict that never arrived.
  */
 function isPassingVerdict(verdict) {
   return PASSING_VERDICTS.includes(String(verdict == null ? '' : verdict).trim());
 }
 
 /**
- * @returns {{ ok: boolean, message: string|null }} `message` is the reason to
- *   print when the gate refuses, and is null when it does not.
+ * @returns {{ ok: boolean, message: string|null, notice?: string }} `message`
+ *   is the reason to print when the gate refuses, and is null when it does not.
+ *   `notice` is said on a pass that verified nothing.
  */
-function gateDecision({ mode, platformExitCode, platformVerdict, localVerdict, claimRefusal }) {
+function gateDecision({ mode, platformExitCode, platformVerdict, localVerdict, claimRefusal, fixApplied }) {
+  const fixed = String(fixApplied == null ? '' : fixApplied).trim() === 'true';
   if (mode === 'platform') {
     // A fork's claim refused over the maintainer's settings or the platform's
     // state, said in a notice already: a contributor's pull request does not
@@ -41,9 +55,19 @@ function gateDecision({ mode, platformExitCode, platformVerdict, localVerdict, c
       return { ok: true, message: null };
     }
     const code = String(platformExitCode == null ? '' : platformExitCode).trim();
+    const verdict = String(platformVerdict == null ? '' : platformVerdict).trim();
     // Absent, rather than zero: the step that records it never ran.
     if (code === '') {
       return { ok: false, message: 'the verification did not run' };
+    }
+    // The CLI exits 1 for a job that verified nothing, so that a caller reading
+    // the exit status alone never takes it for a pass. This gate reads the
+    // verdict as well, and `not_applicable` is an answer: that one exit, with
+    // that one verdict, passes. Any other exit still fails below.
+    if (code === '1' && verdict === 'not_applicable') {
+      return fixed
+        ? { ok: false, message: UNVERIFIED_FIX_MESSAGE }
+        : { ok: true, message: null, notice: NOT_APPLICABLE_NOTICE };
     }
     if (code !== '0') {
       return { ok: false, message: `verification did not pass (exit ${code})` };
@@ -58,11 +82,19 @@ function gateDecision({ mode, platformExitCode, platformVerdict, localVerdict, c
         message: `the verification exited cleanly but produced no passing verdict (${named}) — nothing was verified`,
       };
     }
+    if (verdict === 'not_applicable') {
+      return fixed
+        ? { ok: false, message: UNVERIFIED_FIX_MESSAGE }
+        : { ok: true, message: null, notice: NOT_APPLICABLE_NOTICE };
+    }
     return { ok: true, message: null };
   }
 
   // Local mode reads the verdict the agent wrote. Same rule, reached from the
   // other side: there is no exit status to be misled by here, only the verdict.
+  if (fixed && String(localVerdict == null ? '' : localVerdict).trim() === 'not_applicable') {
+    return { ok: false, message: UNVERIFIED_FIX_MESSAGE };
+  }
   if (isPassingVerdict(localVerdict)) {
     return { ok: true, message: null };
   }
@@ -77,16 +109,20 @@ function main() {
     platformVerdict: process.env.PLATFORM_VERDICT,
     localVerdict: process.env.LOCAL_VERDICT,
     claimRefusal: process.env.CLAIM_REFUSAL,
+    fixApplied: process.env.FIX_APPLIED,
   });
 
   if (decision.ok) {
+    if (decision.notice) {
+      console.log(`::notice::${decision.notice}`);
+    }
     return;
   }
   console.log(`::error::${decision.message}`);
   process.exitCode = 1;
 }
 
-module.exports = { gateDecision, isPassingVerdict, PASSING_VERDICTS };
+module.exports = { gateDecision, isPassingVerdict, PASSING_VERDICTS, NOT_APPLICABLE_NOTICE, UNVERIFIED_FIX_MESSAGE };
 
 if (require.main === module) {
   main();

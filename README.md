@@ -657,7 +657,7 @@ nobody validates is a setting that silently did not apply.
 
 | Output | Description |
 |--------|-------------|
-| `verdict` | `pass`, `fail`, `not_applicable`, or `unknown` |
+| `verdict` | `pass`, `fail`, `not_applicable`, or `unknown`. The job passes on `pass`, and on `not_applicable` in a run that applied no fix. `not_applicable` means the run verified nothing: the report says so, and in platform mode the job also carries a notice. After a fix it fails the job, since the fix went unverified |
 | `mode` | Where the verification ran: `platform` or `local` |
 | `job_id` | Verification job id — platform mode only |
 | `job_url` | IronBee Console link for the run — platform mode only, once the job has started |
@@ -711,6 +711,8 @@ Console.
 One fix round per run, and a re-verification only where it can mean something.
 
 A **tunnelled** target is re-verified: the application is restarted with the fixed code and a second verification runs. A **deployed URL** is not — the deployment still serves the code that was deployed, so a second run would verify the same bytes and report a result unrelated to the fix. There the loop closes when the fix is deployed and the workflow runs again.
+
+A fix is committed, or opened as a pull request, only when the verification after it passed. One that ends in `fail`, `unknown` or `not_applicable`, or does not run, keeps the fix out, and a `not_applicable` after a fix fails the job: the fix was not verified. On a deployed URL, where no verification can follow the fix, the fix lands as before. The local engine follows the same rule with its own last verdict.
 
 ### Evidence Collection
 
