@@ -156,7 +156,8 @@ fetch() {
 }
 
 # A directory of the action's own, whole or not there at all: the build is
-# unpacked beside it and moved in only once it is checked and runs.
+# unpacked beside it and moved in only once it is checked and runs, and only
+# then is <name>.complete written beside it, as the tool cache marks a copy.
 download() {
   local root work line expected file name actual version
   if [ -z "$OS" ] || [ -z "$ARCH" ] || [ "$OS" = win ]; then
@@ -164,13 +165,16 @@ download() {
     return 1
   fi
   root="$(own_directory ironbee-node)" || return 1
-  # A Node.js an earlier use of the action in this job moved in here is used as
-  # it is: fetched again, a second download that fails would lose a working one.
+  # A Node.js an earlier use of the action in this job completed here is used
+  # as it is: fetched again, a second download that fails would lose a working
+  # one. Only a copy the action marked complete, of the major it downloads, is
+  # ever run: anything else here it did not check.
   for version in $(
-    for dir in "$root"/node-v*-"$OS-$ARCH"; do
-      if [ -d "$dir" ]; then
-        version="${dir##*/node-v}"
-        echo "${version%-"$OS-$ARCH"}"
+    for marker in "$root"/node-v"$MAJOR".*-"$OS-$ARCH".complete; do
+      version="${marker##*/node-v}"
+      version="${version%-"$OS-$ARCH".complete}"
+      if [[ "$version" =~ ^$MAJOR\.[0-9]+\.[0-9]+$ ]] && [ -f "$marker" ] && [ -d "${marker%.complete}" ]; then
+        echo "$version"
       fi
     done | sort -t. -k1,1nr -k2,2nr -k3,3nr
   ); do
@@ -220,7 +224,9 @@ download() {
     rm -rf "$work"
     return 1
   fi
-  # One already there does not run, or it would have been used above.
+  # One already there was not marked complete or does not run, or it would
+  # have been used above. Its marker goes first, so none outlives the copy.
+  rm -f "${root:?}/$name.complete"
   rm -rf "${root:?}/$name"
   if ! mv "$work/$name" "$root/$name"; then
     echo "::warning::could not move the unpacked $name into $root"
@@ -228,6 +234,9 @@ download() {
     return 1
   fi
   rm -rf "$work"
+  if ! : > "$root/$name.complete"; then
+    echo "::warning::could not mark $name complete, so a later use in this job downloads it again"
+  fi
   echo "Node.js ${name#node-v} from nodejs.org, checked against its SHA-256 ($root/$name/bin)"
   DOWNLOADED="$root/$name/bin"
 }
