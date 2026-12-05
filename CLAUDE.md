@@ -4,11 +4,11 @@ GitHub Action for IronBee CLI — Verify and fix code changes using IronBee DevT
 
 ## Project Overview
 
-This is a **composite GitHub Action** that orchestrates [IronBee CLI](https://github.com/ironbee-ai/ironbee-cli) and [Claude Code CLI](https://github.com/anthropics/claude-code) to automatically verify code changes in a browser and fix issues found. Supports push, PR, manual (`workflow_dispatch`), and scheduled (`schedule`) triggers.
+This is a **composite GitHub Action** that orchestrates [IronBee CLI](https://github.com/ironbee-ai/ironbee-cli) and [Claude Code CLI](https://github.com/anthropics/claude-code) to automatically verify code changes against a running application (a web application in a browser, or an API by calling it, as `verification_type` says) and fix issues found. Supports push, PR, manual (`workflow_dispatch`), and scheduled (`schedule`) triggers.
 
 ## Two verification modes
 
-The verification runs either on the **IronBee platform** (a verification job created through `ironbee verify run web`, followed to a verdict) or **locally** (Claude Code on the runner, as it always did). `verification_mode` picks; `auto` reads repository visibility and whether an Anthropic credential is set. Off github.com (a GHE.com tenant, a GitHub Enterprise Server) the repository counts as private: the platform reads it only through the App registered for its host.
+The verification runs either on the **IronBee platform** (a verification job created through `ironbee verify run web` or `ironbee verify run api`, as `verification_type` says, followed to a verdict) or **locally** (Claude Code on the runner, as it always did). `verification_mode` picks; `auto` reads repository visibility and whether an Anthropic credential is set. Off github.com (a GHE.com tenant, a GitHub Enterprise Server) the repository counts as private: the platform reads it only through the App registered for its host.
 
 Everything after the verdict is shared: the fix round, the commit, the PR, the report. That is why the agent no longer commits — where a fix lands depends on the trigger, and a step decides it.
 
@@ -26,17 +26,21 @@ names the default stage) and `IRONBEE_API_KEY` in their environment. A service w
 OTel collector reads them ships its traces and logs into the verification session.
 Nothing is written to disk for it; the values live only in those steps' environments.
 
+## A web application or an API
+
+`verification_type` (`web` by default, or `api`) is resolved and checked by `resolve-plan.js` and published as the plan's `verification_type` output. On the platform it is the CLI's target word, `ironbee verify run "$VERIFICATION_TYPE"`, in both the verification and the re-verification, a fork's claim included: the CLI's two targets take the same options, so nothing else differs. On the runner, an API is verified with the backend DevTools, whose protocol calls are the backend cycle's evidence: the `Configure IronBee` step turns `backend` on and `browser` off after the `ironbee_extra_config` merge, so no setting brings the browser back, and the Playwright cache and the Chromium install are skipped. The local prompt says the application is an API verified by calling it, and asks for requests and responses as evidence instead of screenshots. A deployed API answering 401 or 403 to the reachability check is a warning, not the deployment-protection refusal, and its advice follows the engine: `app_secret_headers` or `verification_prompt` on the platform, `verification_prompt` alone on the runner, where the headers do nothing. The fix round's prompt reads the type too.
+
 ## How It Works (local mode)
 
 1. Installs `@ironbee-ai/cli` and `@anthropic-ai/claude-code` globally
-2. Writes `.ironbee/config.json` with the collector URL, per-mode DevTools enable flags, and per-mode MCP `LOG_FILE` paths under `.ironbee/artifacts/` so DevTools logs ship with the evidence (the IronBee API key is **never** written to disk — it is passed to `ironbee install` and `claude` as the `IRONBEE_API_KEY` env var, inherited by hooks and MCP subprocesses); `ironbee_extra_config` JSON is deep-merged on top so any IronBee CLI setting can be overridden without a dedicated input
+2. Writes `.ironbee/config.json` with the collector URL, per-mode DevTools enable flags, and per-mode MCP `LOG_FILE` paths under `.ironbee/artifacts/` so DevTools logs ship with the evidence (the IronBee API key is **never** written to disk — it is passed to `ironbee install` and `claude` as the `IRONBEE_API_KEY` env var, inherited by hooks and MCP subprocesses); `ironbee_extra_config` JSON is deep-merged on top so any IronBee CLI setting can be overridden without a dedicated input, except that an API run (`verification_type: api`) keeps `backend` on and `browser` off
 3. Runs `ironbee install --client claude` to set up hooks, skills, rules, and MCP config
-4. Sets up Playwright Chromium with GitHub Actions cache
+4. Sets up Playwright Chromium with GitHub Actions cache, for a web application only
 5. Builds a context-aware verification prompt:
    - **push/PR**: diff-based verification with `/ironbee-verify`
    - **manual/scheduled**: full application verification with `/ironbee-verify full`
 6. Runs Claude Code CLI with IronBee hooks + IronBee DevTools MCP (`@ironbee-ai/devtools`)
-7. Collects evidence (screenshots, recordings, verdicts) and uploads as artifacts
+7. Collects evidence (screenshots and recordings, or an API's requests and responses, and the verdicts) and uploads as artifacts
 8. Posts a verification report comment on PRs
 9. On non-PR events (push, manual, scheduled), creates a fix PR if issues are found
 
@@ -53,8 +57,8 @@ action.yml                # Composite action definition — steps only
 ghes/action.yml           # GitHub Enterprise Server entry point, generated from
                           #   action.yml by scripts/build-ghes-action.js
 scripts/
-  resolve-plan.js         # mode, target, port, repo binding, CLI flags, budget floor,
-                          #   and whether a fork's run claims
+  resolve-plan.js         # mode, what is verified (web / api), target, port, repo
+                          #   binding, CLI flags, budget floor, and whether a fork's run claims
   github-host.js          # the host of the server URL and its flavor (github_com /
                           #   ghe_com / ghes), for `gh` and the artifact steps
   claim-proof.js          # a fork's claim: the masked proof, and the artifact its hash names
@@ -96,7 +100,7 @@ Grouped by area in `action.yml`, in this order, and the README table mirrors it.
 **IronBee — config & hygiene:** `ironbee_extra_config` (raw JSON, deep-merged into `.ironbee/config.json`), `ironbee_exclude_files`
 **Claude auth (one required):** `anthropic_api_key`, `claude_code_oauth_token`
 **Claude Code — install & runtime (local only):** `claude_code_cli_version`, `claude_code_model`, `claude_code_max_turns`, `claude_code_args`
-**What to verify:** `verification_prompt`, `verification_apply_fix`
+**What to verify:** `verification_type`, `verification_prompt`, `verification_apply_fix`
 **App:** `app_install_command`, `app_build_command`, `app_start_command`, `app_url`, `app_port`, `app_wait_seconds`, `app_headers`, `app_secret_headers`
 **GitHub:** `github_token`
 **Options:** `working_directory`, `verbose`

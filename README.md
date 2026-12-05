@@ -18,7 +18,7 @@ The verification itself can run in one of two places. Everything after it — th
 |---|---|---|
 | Where the agent runs | IronBee's infrastructure | this runner |
 | Model cost | IronBee's | your Anthropic account |
-| Runner setup | none — no Chromium, no DevTools install | Chromium, DevTools, MCP, ~2 minutes |
+| Runner setup | none — no Chromium, no DevTools install | Chromium (none for an API), DevTools, MCP, ~2 minutes |
 | Needs an Anthropic credential | only to fix what it finds | yes |
 | Evidence | in the IronBee Console | Console **and** a workflow artifact |
 | Private repositories | needs the IronBee GitHub App installed | works with any checkout |
@@ -30,6 +30,41 @@ The verification itself can run in one of two places. Everything after it — th
 - the repository is **private** with no Anthropic credential → **platform**, because it is the only engine available. If the App is missing the run fails saying so — set `ironbee_bind_repository: false` to verify the application without a checkout instead.
 
 Off github.com (a GHE.com tenant, a GitHub Enterprise Server) the repository counts as private whatever its visibility: the platform reads it only through the App registered for its host. See [GitHub Enterprise](#github-enterprise).
+
+## A web application or an API
+
+`verification_type` says what is verified. `web`, the default, is a web
+application, verified in a browser. `api` is an API, verified by calling it:
+HTTP, GraphQL, gRPC and WebSocket requests, and the responses they get. Both
+take the same target, a deployed `app_url` or an application started on the
+runner, and both run in either mode.
+
+```yaml
+      - uses: ironbee-ai/ironbee-action@v1
+        with:
+          ironbee_api_key: ${{ secrets.IRONBEE_API_KEY }}
+          verification_type: api
+          app_start_command: 'npm start'
+          app_port: '8080'
+```
+
+- **On the platform** the job runs the platform's API harness in place of the
+  browser one. A pull request from a fork claims an API's verification just as
+  it claims a web application's.
+- **On this runner** the agent verifies an API with the backend DevTools: the
+  action turns them on and the browser DevTools off, whatever
+  `ironbee_browser_devtools`, `ironbee_backend_devtools` and
+  `ironbee_extra_config` say, and installs no browser. The other DevTools
+  platforms (Node.js, Python, terminal) apply as you set them. The agent saves
+  the requests it made and the responses they got as the run's evidence.
+- **A deployed API that answers 401 or 403** to the action's first request is a
+  warning, not a refusal: an API that needs credentials says so, where a web
+  application would be showing a login page. On the platform, give the run the
+  credentials in `app_secret_headers`, or say in `verification_prompt` how to
+  obtain them. The request carries the headers you gave, so a 401 or 403 that
+  answers `app_secret_headers` says to check that their credentials are valid
+  for the API. Plain `app_headers` carry no credentials. On
+  this runner the headers do nothing, so say it in `verification_prompt`.
 
 ## What a run does
 
@@ -76,8 +111,8 @@ The action adapts its behavior based on the trigger event:
 
 | Trigger | Verification Mode | Fix Behavior |
 |---------|-------------------|-------------|
-| `pull_request` | Diff-based — verifies changed pages | Commits fixes to PR branch, posts verification report comment unless the platform publishes the run on the pull request itself |
-| `push` (main/master) | Diff-based — verifies changed pages | Creates fix PR automatically if issues found |
+| `pull_request` | Diff-based — verifies changed pages (endpoints, for an API) | Commits fixes to PR branch, posts verification report comment unless the platform publishes the run on the pull request itself |
+| `push` (main/master) | Diff-based — verifies changed pages (endpoints, for an API) | Creates fix PR automatically if issues found |
 | `workflow_dispatch` | Full — verifies entire application | Creates fix PR automatically if issues found |
 | `schedule` | Full — verifies entire application | Creates fix PR automatically if issues found |
 | `issue_comment` | Diff-based — verifies the pull request the comment is on (never switched off by `verification_auto`) | Commits fixes to the PR branch **only when the comment asks**, posts the report comment unless the platform publishes the run on the pull request itself |
@@ -90,7 +125,7 @@ on:
     types: [opened, synchronize]
 ```
 
-Reviews the PR diff, verifies affected pages, and posts a verification report comment — unless the platform publishes the run on the pull request itself. Fixes are committed directly to the PR branch.
+Reviews the PR diff, verifies affected pages (or endpoints, for an API), and posts a verification report comment — unless the platform publishes the run on the pull request itself. Fixes are committed directly to the PR branch.
 
 ### Push to Main
 
@@ -100,7 +135,7 @@ on:
     branches: [main]
 ```
 
-Reviews the pushed commit diff and verifies affected pages. If issues are found, creates a new branch with fixes and opens a PR.
+Reviews the pushed commit diff and verifies affected pages (or endpoints, for an API). If issues are found, creates a new branch with fixes and opens a PR.
 
 ### Scheduled Smoke Test
 
@@ -410,7 +445,8 @@ verification, and the run would report on the login page. The action refuses tha
 case in preflight, by name. The preflight request carries `app_headers` and
 `app_secret_headers` as the platform run does, so a protection they bypass passes
 it; local mode does not use them, so there a 401 or 403 is refused whatever they
-hold.
+hold. With `verification_type: api` a 401 or 403 is a warning instead: an API
+answers it to a call without credentials, and there is no login page to report on.
 
 The preflight follows no redirect — curl would repeat the headers to whatever
 host it names — so an SSO redirect is logged with its 3xx status and not refused,
@@ -510,7 +546,7 @@ The PR comment includes a link to the IronBee Console for the verification sessi
 
 ### Enable Additional DevTools Platforms
 
-By default only the browser platform runs. Opt into the others when you want IronBee to verify those layers too. They apply to **local mode** — a platform run uses the platforms its harness declares:
+By default only the browser platform runs, and with `verification_type: api` only the backend platform, the browser left out. Opt into the others when you want IronBee to verify those layers too. They apply to **local mode** — a platform run uses the platforms its harness declares:
 
 ```yaml
 - uses: ironbee-ai/ironbee-action@v1
@@ -570,7 +606,7 @@ For any IronBee CLI setting not exposed as a dedicated input, pass a JSON object
 | `ironbee_job_timeout_minutes` | No | | Run timeout for the verification job. Empty uses the API default |
 | **IronBee — DevTools platforms** (local mode only) | | | |
 | `ironbee_browser_devtools` | No | `true` | Web UI, DOM, console, a11y, screenshots, recording |
-| `ironbee_backend_devtools` | No | `false` | HTTP, gRPC, GraphQL, WebSocket, DB, logs |
+| `ironbee_backend_devtools` | No | `false` | HTTP, gRPC, GraphQL, WebSocket, DB, logs. Always on with `verification_type: api`, and the browser always off |
 | `ironbee_node_devtools` | No | `false` | Node.js runtime — tracepoints, exceptions, variables, HTTP capture |
 | `ironbee_python_devtools` | No | `false` | Python runtime (debugpy) — tracepoints, exceptions, logs, thread dumps |
 | `ironbee_terminal_devtools` | No | `false` | CLI, REPL and TUI verification by driving a PTY. **This gives the agent a shell on the runner** — enable it only where that is the thing being verified |
@@ -586,6 +622,7 @@ For any IronBee CLI setting not exposed as a dedicated input, pass a JSON object
 | `claude_code_max_turns` | No | `100` | Maximum conversation turns for the agent that runs on this runner |
 | `claude_code_args` | No | | Additional Claude Code CLI arguments |
 | **What to verify, and what to do about it** | | | |
+| `verification_type` | No | `web` | `web` verifies a web application in a browser, `api` an API by calling it (HTTP, GraphQL, gRPC, WebSocket). Both modes take either. On this runner `api` turns the backend DevTools on and the browser off, and installs no browser. See [A web application or an API](#a-web-application-or-an-api) |
 | `verification_prompt` | No | | Additional instructions for the verification agent. Reaches whichever engine runs |
 | `verification_apply_fix` | No | `true` | Apply fixes for the issues a failing verification reports. Needs an Anthropic credential; without one the run verifies and reports only |
 | **Application under test** | | | |
@@ -626,12 +663,12 @@ nobody validates is a setting that silently did not apply.
 
 ### Verification Flow
 
-1. **Setup** — Installs `@ironbee-ai/cli`, `@anthropic-ai/claude-code`, `@ironbee-ai/devtools`, and Playwright Chromium (cached across runs)
+1. **Setup** — Installs `@ironbee-ai/cli`, `@anthropic-ai/claude-code`, `@ironbee-ai/devtools`, and Playwright Chromium (cached across runs; not for an API)
 2. **Configure** — Writes `.ironbee/config.json` with the collector URL, the DevTools platform enable flags, and the MCP `LOG_FILE` paths under `.ironbee/artifacts/` (deep-merging `ironbee_extra_config` on top), then runs `ironbee install --client claude` to set up hooks, skills, rules, and MCP config. The IronBee API key is passed via the `IRONBEE_API_KEY` env var (not written to disk) and inherited by hooks and MCP subprocesses
 3. **Verify** — Claude Code runs `/ironbee-verify` (or `/ironbee-verify full` for manual/scheduled) which:
    - Reviews the code diff (push/PR) or tests the full app (manual/scheduled)
    - Builds and starts the application
-   - Records sessions via the enabled DevTools modes and takes screenshots
+   - Records sessions via the enabled DevTools modes and takes screenshots (for an API, makes the requests and keeps the responses)
    - Tests functionality and checks for errors
    - Submits a verdict (pass/fail)
 4. **Fix** — If verification fails, Claude Code fixes the issues and re-verifies
@@ -672,7 +709,7 @@ A **tunnelled** target is re-verified: the application is restarted with the fix
 
 ### Evidence Collection
 
-Screenshots and recordings are organized by verification cycle:
+Screenshots and recordings are organized by verification cycle (an API run keeps its requests and responses there instead):
 
 ```
 .ironbee/artifacts/
@@ -688,7 +725,7 @@ Evidence is uploaded as GitHub Actions artifacts (30-day retention) and linked i
 
 ### Caching
 
-Playwright Chromium binaries (~200MB) are cached using `actions/cache` to speed up subsequent runs. The cache key is based on the runner OS. Browser downloads during `npm install` are skipped (`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=true`) and installed separately with system dependencies.
+Playwright Chromium binaries (~200MB) are cached using `actions/cache` to speed up subsequent runs. An API run installs no browser and skips the cache. The cache key is based on the runner OS. Browser downloads during `npm install` are skipped (`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=true`) and installed separately with system dependencies.
 
 ## License
 
