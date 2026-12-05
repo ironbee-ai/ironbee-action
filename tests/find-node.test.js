@@ -96,8 +96,11 @@ function dist({ version = '22.99.0', badSum = false } = {}) {
 
 const NOWHERE = pathToFileURL(path.join(os.tmpdir(), 'find-node-no-such-dist')).href;
 
-/** The script, run as the step runs it: what it wrote and printed. */
-function find({ jobBin = null, cache = null, distUrl = NOWHERE, toolsDir = TOOLS } = {}) {
+/**
+ * The script, run as the step runs it: what it wrote and printed. Without
+ * `runnerTemp`, as outside a runner, with TMPDIR at `tmpdir`.
+ */
+function find({ jobBin = null, cache = null, distUrl = NOWHERE, toolsDir = TOOLS, runnerTemp: onRunner = true, tmpdir = null } = {}) {
   const files = temporary('find-node-files-');
   const runnerTemp = path.join(files, 'runner temp');
   fs.mkdirSync(runnerTemp);
@@ -110,7 +113,8 @@ function find({ jobBin = null, cache = null, distUrl = NOWHERE, toolsDir = TOOLS
     env: {
       PATH: [jobBin, toolsDir].filter(Boolean).join(path.delimiter),
       ...(cache ? { RUNNER_TOOL_CACHE: cache } : {}),
-      RUNNER_TEMP: runnerTemp,
+      ...(onRunner ? { RUNNER_TEMP: runnerTemp } : {}),
+      ...(tmpdir ? { TMPDIR: tmpdir } : {}),
       GITHUB_OUTPUT: output,
       GITHUB_PATH: githubPath,
     },
@@ -264,13 +268,46 @@ test('find node: a download that does not match its SHA-256 is not used, and bot
   assert.deepEqual(fs.readdirSync(path.join(result.runnerTemp, 'ironbee-node')), []);
 });
 
-test('find node: with no SHA-256 tool, a download is not used, and that is what the warning says', () => {
-  const result = find({ distUrl: dist().url, toolsDir: tools(['sha256sum', 'shasum', 'openssl']) });
+// No SHA-256 at all is one case, whatever the reason: no tool, or one that
+// failed or printed something else.
+test('find node: a download whose SHA-256 cannot be computed is not used, and the warning says so', () => {
+  const failing = tools(['sha256sum', 'shasum', 'openssl']);
+  fs.writeFileSync(path.join(failing, 'sha256sum'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const garbled = tools(['sha256sum', 'shasum', 'openssl']);
+  fs.writeFileSync(path.join(garbled, 'sha256sum'), '#!/bin/sh\necho "sha256sum: read error"\n', { mode: 0o755 });
 
-  assert.equal(result.status, 1);
-  assert.match(result.stdout, /::warning::no SHA-256 tool \(sha256sum, shasum or openssl\) to check node-v22\.99\.0-[a-z]+-[a-z0-9]+\.tar\.gz with, so it is not used/);
-  assert.doesNotMatch(result.stdout, /does not match/);
-  assert.deepEqual(fs.readdirSync(path.join(result.runnerTemp, 'ironbee-node')), []);
+  for (const [why, toolsDir] of [['no tool', tools(['sha256sum', 'shasum', 'openssl'])], ['a tool that fails', failing], ['a tool that prints no SHA-256', garbled]]) {
+    const result = find({ distUrl: dist().url, toolsDir });
+    assert.equal(result.status, 1, why);
+    assert.match(result.stdout, /::warning::no SHA-256 of node-v22\.99\.0-[a-z]+-[a-z0-9]+\.tar\.gz could be computed \(tried sha256sum, shasum and openssl\), so it is not used/, why);
+    assert.doesNotMatch(result.stdout, /does not match/, why);
+    assert.deepEqual(fs.readdirSync(path.join(result.runnerTemp, 'ironbee-node')), [], why);
+  }
+});
+
+// Outside a runner a fixed name in a shared temporary directory is one another
+// user could make first and fill with commands the action's steps would run.
+test('find node: without RUNNER_TEMP each directory of the action is a new one, never one already there', () => {
+  const tmpdir = temporary('find-node-shared-tmp-');
+  for (const name of ['ironbee-tools', 'ironbee-node']) {
+    fs.mkdirSync(path.join(tmpdir, name, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(tmpdir, name, 'bin', 'ironbee'), '#!/bin/sh\necho planted\n', { mode: 0o755 });
+  }
+
+  const downloaded = find({ distUrl: dist().url, runnerTemp: false, tmpdir });
+  assert.equal(downloaded.status, 0, downloaded.stdout + downloaded.stderr);
+  const { tools, bin } = downloaded.outputs;
+  assert.equal(path.dirname(tools), tmpdir);
+  assert.match(path.basename(tools), /^ironbee-tools\.[A-Za-z0-9]{6}$/);
+  assert.deepEqual(fs.readdirSync(tools), []);
+  assert.equal((fs.statSync(tools).mode & 0o777).toString(8), '700');
+  assert.equal(path.dirname(path.dirname(path.dirname(bin))), tmpdir);
+  assert.match(path.basename(path.dirname(path.dirname(bin))), /^ironbee-node\.[A-Za-z0-9]{6}$/);
+  assert.equal(versionOf(bin), 'v22.99.0');
+
+  const again = find({ jobBin: jobNode('22.16.0'), runnerTemp: false, tmpdir });
+  assert.notEqual(again.outputs.tools, tools);
+  assert.equal(path.dirname(again.outputs.tools), tmpdir);
 });
 
 test('find node: with no Node.js 22.16.0 or newer anywhere, the error says what the job can do', () => {
