@@ -266,8 +266,8 @@ A fork's run claims when all of these hold:
 - The run has no `ironbee_api_key`. A fork's run gets an empty secret, so the
   usual `${{ secrets.IRONBEE_API_KEY }}` is fine.
 - The run is on github.com.
-- The application starts on the runner (`app_start_command` with `app_port`, or
-  a localhost `app_url`), and IronBee reaches it through the tunnel.
+- `app_start_command` starts the application on the runner, with `app_port` or
+  a localhost `app_url`, and IronBee reaches it through the tunnel.
 - `verification_mode` is `auto` or `platform`.
 
 Any other fork run is refused, and the error says what is missing.
@@ -286,8 +286,10 @@ needs nothing else:
 What a claimed run does:
 
 - It makes a random secret, masks it, and uploads a small artifact named after
-  the secret's hash (`ironbee-claim-…`, kept for a day). The secret itself goes
-  to IronBee alone.
+  the secret's hash (`ironbee-claim-…`, kept for a day). The secret leaves the
+  run only for IronBee, so nobody outside the run sees it. Code inside the run,
+  the pull request's own included, can read it, and gains nothing by it: it
+  claims only that run's own verification.
 - It runs the verification as usual. `verification_prompt` reaches the agent as
   notes that came with the run.
 - The job is the repository's own project, bound to the pull request, with no

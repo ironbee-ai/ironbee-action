@@ -601,6 +601,7 @@ runs:
         APP_URL: ${{ inputs.app_url }}
         INPUT_APP_HEADERS: ${{ inputs.app_headers }}
         INPUT_APP_SECRET_HEADERS: ${{ inputs.app_secret_headers }}
+        CLAIM: ${{ steps.plan.outputs.claim }}
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         # The headers the run will send, so a protection bypass passes here too.
@@ -608,7 +609,7 @@ runs:
         # Read into this shell and handed to curl on stdin, never as arguments.
         HEADER_LINES=""
         if [ "${{ steps.plan.outputs.mode }}" = "platform" ]; then
-          HEADER_LINES="$(node "${{ github.action_path }}/scripts/resolve-plan.js" --header-lines)"
+          HEADER_LINES="$(node "${{ github.action_path }}/scripts/resolve-plan.js" --header-lines "--claim=$CLAIM")"
         fi
         # Redirects are never followed, with headers or without: curl repeats
         # custom headers to every host it is redirected to, and these carry
@@ -689,9 +690,10 @@ runs:
     #
     # A pull request from a fork runs with no secret, so the platform verifies
     # it by claim, and the run proves itself with an artifact only code inside
-    # it can upload, named after a secret that goes to the platform alone. Made
-    # before the application starts, so the artifact is listed long before the
-    # claim. A `run:` step here has no runtime token, so the upload is a `uses:`.
+    # it can upload, named after a secret that leaves the run only for the
+    # platform. Made before the application starts, so the artifact is listed
+    # long before the claim. A `run:` step here has no runtime token, so the
+    # upload is a `uses:`.
     - name: Make the run's proof
       id: claim-proof
       if: steps.plan.outputs.claim == 'true'
@@ -1129,14 +1131,12 @@ runs:
 
         # Emitted straight into this step rather than carried on a step output:
         # a step output is a file on the runner that outlives the step, and this
-        # one carries the caller's secret. A fork's claim sends no header.
-        if [ "$CLAIM" != "true" ]; then
-          while IFS= read -r line; do
-            if [ -n "$line" ]; then
-              ARGS+=("$line")
-            fi
-          done < <(node "${{ github.action_path }}/scripts/resolve-plan.js" --secret-header-args)
-        fi
+        # one carries the caller's secret. A fork's claim emits none.
+        while IFS= read -r line; do
+          if [ -n "$line" ]; then
+            ARGS+=("$line")
+          fi
+        done < <(node "${{ github.action_path }}/scripts/resolve-plan.js" --secret-header-args "--claim=$CLAIM")
 
         # A fork's claim: the proof reaches the CLI through its environment,
         # never its arguments, which the process list shows.

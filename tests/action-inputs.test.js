@@ -1189,6 +1189,37 @@ function platformCall(env) {
 
 // The proof stays out of argv, where the process list shows it, and a claim
 // sends no header.
+// The probe of a deployed URL reads the header lines under the plan's CLAIM,
+// so a claim sends no header there either, should the probe ever run.
+test('reachability: a claim sends the probe no header', () => {
+  assert.match(header('Check the deployment is reachable'), /\n\s+CLAIM: \$\{\{ steps\.plan\.outputs\.claim \}\}\n/);
+  assert.match(header('Run platform verification'), /\n\s+CLAIM: \$\{\{ steps\.plan\.outputs\.claim \}\}\n/);
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'curl-stub-'));
+  const sent = path.join(bin, 'sent');
+  fs.writeFileSync(path.join(bin, 'curl'), [
+    '#!/usr/bin/env bash',
+    `{ printf 'args=%s\\n' "$*"; cat; } > "${sent}"`,
+    'printf "200 "',
+  ].join('\n'), { mode: 0o755 });
+  const probe = (claim) => {
+    runPiece('Check the deployment is reachable', 'HEADER_LINES=""', null,
+      { 'steps.plan.outputs.mode': 'platform', 'github.action_path': ROOT }, bin, {
+        PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+        APP_URL: 'https://preview.example.com',
+        INPUT_APP_HEADERS: 'X-E2E: 1',
+        INPUT_APP_SECRET_HEADERS: 'X-Bypass: s3cret',
+        CLAIM: claim,
+      });
+    return fs.readFileSync(sent, 'utf8');
+  };
+  const claimed = probe('true');
+  assert.doesNotMatch(claimed, /-H @-/);
+  assert.doesNotMatch(claimed, /X-E2E|X-Bypass/);
+  const keyed = probe('false');
+  assert.match(keyed, /-H @-/);
+  assert.match(keyed, /X-E2E: 1\nX-Bypass: s3cret/);
+});
+
 test('platform run: a claim hands the CLI its proof in the environment alone', () => {
   const proofPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'proof-')), 'proof');
   const proof = 'ab'.repeat(32);

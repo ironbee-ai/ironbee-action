@@ -108,12 +108,13 @@ function claimRefusalOf(failure) {
 }
 
 /**
- * A claimed job that ended with no result for the account's own reasons: the
+ * A claimed job that failed with no result for the account's own reasons: the
  * job's token reads those as one error of type `unavailable`, so it is the
- * `unavailable` refusal. Any other error of a claimed job is the job's own.
+ * `unavailable` refusal. Any other ending of a claimed job is the job's own.
  */
 function jobRefusalOf(job) {
-  if (!job || job.result || !job.error || typeof job.error.type !== 'string') {
+  if (!job || job.result || !job.error || typeof job.error.type !== 'string'
+      || typeof job.status !== 'string' || job.status.trim().toLowerCase() !== 'failed') {
     return '';
   }
   return job.error.type.trim().toUpperCase() === 'UNAVAILABLE' ? 'unavailable' : '';

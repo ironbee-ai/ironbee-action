@@ -411,3 +411,28 @@ test('step: the same job outside claim mode is read as before', () => {
   assert.match(outputs, /^verdict=unknown$/m);
   assert.match(outputs, /^job_id=job-1$/m);
 });
+
+// Only a job that really failed that way reads as not verified: a job still
+// running, cancelled or succeeded with the same error is the job's own.
+test('job refusal: needs the failed status, compared without case', () => {
+  for (const status of ['failed', 'FAILED', ' Failed ']) {
+    const body = job({ status, error: { type: 'unavailable', message: null } });
+    assert.equal(summarize(JSON.stringify(body), HOST, { claim: true }).claimRefusal, 'unavailable', status);
+  }
+  for (const status of ['running', 'queued', 'cancelled', 'succeeded', '', undefined]) {
+    const body = job({ status, error: { type: 'unavailable', message: null } });
+    assert.equal(summarize(JSON.stringify(body), HOST, { claim: true }).claimRefusal, '', String(status));
+  }
+});
+
+// The job exists, so its id and its console link are written as for any job.
+test('outputs: a job-level refusal keeps the job\'s id and link', () => {
+  const written = writtenOutputs(summarize(JSON.stringify(unavailableJob('unavailable')), HOST, { claim: true }));
+  assert.match(written, /^claim_refusal=unavailable$/m);
+  assert.match(written, /^job_id=job-1$/m);
+  assert.match(written, /^job_url=https:\/\/console\.ironbee\.dev\/sessions\/sess-1$/m);
+  // A refusal with no job has neither.
+  const refused = writtenOutputs(summarize(refusal('NOT_ENABLED', 403), HOST, { claim: true }));
+  assert.match(refused, /^job_id=$/m);
+  assert.match(refused, /^job_url=$/m);
+});

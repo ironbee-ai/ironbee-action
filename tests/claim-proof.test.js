@@ -115,3 +115,31 @@ test('step: a second run replaces the proof and keeps its mode', () => {
   assert.equal(fs.readFileSync(proofPath, 'utf8'), again.stdout.split('\n')[0].slice('::add-mask::'.length));
   assert.equal(fs.statSync(proofPath).mode & 0o777, 0o600);
 });
+
+// Without the runner's own temporary directory, a fixed name in the shared one
+// could be anyone's: each run makes a new directory only its user can enter.
+test('step: without RUNNER_TEMP each run gets a fresh private directory', () => {
+  const shared = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-tmp-'));
+  const run = () => {
+    const result = spawnSync('node', [SCRIPT], { encoding: 'utf8', env: { PATH: process.env.PATH, TMPDIR: shared } });
+    assert.equal(result.status, 0, result.stderr);
+    const outputs = Object.fromEntries(result.stdout.trim().split('\n').filter((line) => /^[a-z_]+=/.test(line))
+      .map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+    return { proof: result.stdout.split('\n')[0].slice('::add-mask::'.length), outputs };
+  };
+  const first = run();
+  const second = run();
+  const firstDir = path.dirname(first.outputs.proof_path);
+  const secondDir = path.dirname(second.outputs.proof_path);
+
+  assert.notEqual(firstDir, secondDir);
+  for (const [dir, made] of [[firstDir, first], [secondDir, second]]) {
+    assert.equal(path.dirname(dir), shared);
+    assert.match(path.basename(dir), /^ironbee-claim-/);
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(made.outputs.proof_path).mode & 0o777, 0o600);
+    assert.equal(fs.readFileSync(made.outputs.proof_path, 'utf8'), made.proof);
+    assert.equal(made.outputs.artifact_path, path.join(dir, 'artifact'));
+  }
+  assert.equal(fs.existsSync(path.join(shared, 'ironbee-claim')), false);
+});

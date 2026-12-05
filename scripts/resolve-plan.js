@@ -545,7 +545,7 @@ function parseHeaders(raw) {
  * account. Empty means it claims. Each entry is said to the workflow's author
  * as what would make it work.
  */
-function forkClaimNeeds({ eventName, ironbeeApiKey, serverUrl, target, verificationMode }) {
+function forkClaimNeeds({ eventName, ironbeeApiKey, serverUrl, target, appStartCommand, verificationMode }) {
   const needs = [];
   if (eventName !== 'pull_request') {
     needs.push(`the pull_request event (this run is ${eventName || 'another event'})`);
@@ -560,7 +560,12 @@ function forkClaimNeeds({ eventName, ironbeeApiKey, serverUrl, target, verificat
     needs.push(`a run on github.com (this one is on ${host})`);
   }
   if (target === null || target.kind !== 'tunnel') {
-    needs.push('the application started on this runner (app_start_command with app_port, or a localhost app_url)');
+    needs.push('the application on this runner, reached through the tunnel (app_port and no app_url, or a localhost app_url)');
+  }
+  // Started by this action, or nothing would serve the tunnel: the claim is
+  // made, and the run then fails at the start.
+  if (!present(appStartCommand)) {
+    needs.push('app_start_command, so the action starts the application');
   }
   const requested = String(verificationMode || MODE_AUTO).trim().toLowerCase();
   if (requested !== MODE_AUTO && requested !== MODE_PLATFORM) {
@@ -693,6 +698,7 @@ function resolvePlan(input) {
       ironbeeApiKey: input.ironbeeApiKey,
       serverUrl: input.serverUrl,
       target,
+      appStartCommand: input.appStartCommand,
       verificationMode: input.verificationMode,
     })
     : [];
@@ -727,6 +733,7 @@ function resolvePlan(input) {
         ironbeeApiKey: '',
         serverUrl: input.serverUrl,
         target,
+        appStartCommand: input.appStartCommand,
         verificationMode: input.verificationMode,
       }).length === 0;
       errors.push('this pull request comes from a fork, and a comment run holds this repository\'s secrets — '
@@ -1004,7 +1011,11 @@ function writeOutputs(plan) {
  * never written to a step output, where it would outlive the step in a file on
  * the runner.
  */
-function emitSecretHeaderArgs() {
+function emitSecretHeaderArgs(claim) {
+  // A fork's claim sends no header anywhere: the platform fixes the job.
+  if (claim) {
+    return;
+  }
   const lines = [];
   for (const header of parseHeaders(process.env.INPUT_APP_SECRET_HEADERS)) {
     lines.push('--secret-header', header);
@@ -1020,7 +1031,11 @@ function emitSecretHeaderArgs() {
  * to send what the run will send; never written to a step output, for the
  * reason above.
  */
-function emitHeaderLines() {
+function emitHeaderLines(claim) {
+  // Nor to a probe of the application, for the same reason.
+  if (claim) {
+    return;
+  }
   const lines = [
     ...parseHeaders(process.env.INPUT_APP_HEADERS),
     ...parseHeaders(process.env.INPUT_APP_SECRET_HEADERS),
@@ -1031,12 +1046,14 @@ function emitHeaderLines() {
 }
 
 function main() {
+  // The step passes the plan's `claim` output as `--claim=<value>`.
+  const claim = process.argv.includes('--claim=true');
   if (process.argv.includes('--secret-header-args')) {
-    emitSecretHeaderArgs();
+    emitSecretHeaderArgs(claim);
     return;
   }
   if (process.argv.includes('--header-lines')) {
-    emitHeaderLines();
+    emitHeaderLines(claim);
     return;
   }
 

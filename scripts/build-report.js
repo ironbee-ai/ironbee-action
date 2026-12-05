@@ -161,19 +161,25 @@ function buildPlatformReport(job, options) {
   lines.push(HEADER);
   lines.push('');
 
+  const link = opts.jobUrl || (host && job && job.attempt ? `https://${host}/sessions/${job.attempt}` : '');
+
   // A fork's claim refused, or its job ended for the account's own reasons: no
   // verdict to badge and nothing that went wrong, so a neutral note in the
-  // refusal's own fixed words and nothing else.
+  // refusal's own fixed words. A job that exists keeps its link and its id.
   const refusal = result === null ? claimRefusalWords(opts.claimRefusal) : '';
   if (refusal !== '') {
+    if (job !== null && link) {
+      lines.push(`🔗 **[View session in IronBee Console](${link})**`);
+      lines.push('');
+    }
     lines.push(`> ℹ️ **Not verified.** ${refusal}`);
     lines.push('');
     lines.push('---');
-    lines.push('*[IronBee](https://github.com/ironbee-ai/ironbee-action) on the IronBee platform*');
+    const refusedJobLine = job !== null ? `Job \`${job.id}\` · ` : '';
+    lines.push(`*${refusedJobLine}[IronBee](https://github.com/ironbee-ai/ironbee-action) on the IronBee platform*`);
     return lines.join('\n');
   }
 
-  const link = opts.jobUrl || (host && job && job.attempt ? `https://${host}/sessions/${job.attempt}` : '');
   if (link) {
     lines.push(`🔗 **[View session in IronBee Console](${link})**`);
     // A fix round runs a second verification, and the badge above belongs to

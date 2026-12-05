@@ -851,7 +851,7 @@ test('claim: a fork\'s pull_request run with no key, on github.com, with a tunne
     assert.match(plan.modeReason, /fork/);
   }
   // A localhost URL is a tunnel too, and a missing server URL is github.com.
-  assert.equal(resolvePlan(forkRun({ appStartCommand: '', appUrl: 'http://localhost:4000' })).claim, true);
+  assert.equal(resolvePlan(forkRun({ appUrl: 'http://localhost:4000' })).claim, true);
   assert.equal(resolvePlan(forkRun({ serverUrl: '' })).claim, true);
 });
 
@@ -931,8 +931,12 @@ test('claim: each missing condition keeps the fork refusal, naming what would ma
     [{ ironbeeApiKey: 'ib-key' }, /no ironbee_api_key in the run/],
     [{ serverUrl: 'https://github.acme.com' }, /a run on github\.com \(this one is on github\.acme\.com\)/],
     [{ serverUrl: 'https://acme.ghe.com' }, /a run on github\.com \(this one is on acme\.ghe\.com\)/],
-    [{ appStartCommand: '', appUrl: 'https://preview.example.com' }, /the application started on this runner/],
-    [{ appStartCommand: '', appUrl: '' }, /the application started on this runner/],
+    [{ appUrl: 'https://preview.example.com' }, /the application on this runner, reached through the tunnel/],
+    [{ appStartCommand: '', appUrl: '' }, /the application on this runner, reached through the tunnel/],
+    // Nothing would serve the tunnel: the claim would be made, then the run
+    // would fail at the start.
+    [{ appStartCommand: '', appUrl: 'http://localhost:4000' }, /app_start_command, so the action starts the application/],
+    [{ appStartCommand: '' }, /app_start_command, so the action starts the application/],
     [{ verificationMode: 'local', anthropicApiKey: 'sk-ant' }, /verification_mode auto or platform \(it is local\)/],
   ];
   for (const [overrides, need] of cases) {
@@ -982,6 +986,7 @@ test('claim: a fork comment run points to the pull request\'s own run only when 
     { serverUrl: 'https://github.acme.com' },
     { serverUrl: 'https://acme.ghe.com' },
     { appStartCommand: '', appUrl: 'https://preview.example.com' },
+    { appStartCommand: '', appUrl: 'http://localhost:3000' },
     { verificationMode: 'local' },
   ]) {
     const text = resolvePlan(comment({ ...onRunner, ...overrides })).errors.join(' ');
@@ -1415,4 +1420,62 @@ test('plan: the collector the application reports to names the same stage as the
   const plan = resolvePlan(input({ collectorUrl: 'https://collector.service.ironbee.dev' }));
   assert.equal(plan.collectorUrl, 'https://collector.service.ironbee.dev');
   assert.equal(plan.consoleUrl, 'console.ironbee.dev');
+});
+
+// A claim needs both: a tunnel to reach the application, and the action
+// starting it. Each missing one is named alone, so the refusal says exactly
+// what to add.
+test('claim: the tunnel and the start command are named apart, each only when missing', () => {
+  const text = (overrides) => resolvePlan(forkRun(overrides)).errors.join(' ');
+  const tunnel = /the application on this runner, reached through the tunnel/;
+  const start = /app_start_command, so the action starts the application/;
+
+  const noStart = text({ appStartCommand: '', appUrl: 'http://localhost:4000' });
+  assert.match(noStart, start);
+  assert.doesNotMatch(noStart, tunnel);
+
+  const deployed = text({ appUrl: 'https://preview.example.com' });
+  assert.match(deployed, tunnel);
+  assert.doesNotMatch(deployed, start);
+
+  // Refused in the plan, before any proof is made or uploaded.
+  const plan = resolvePlan(forkRun({ appStartCommand: '', appUrl: 'http://localhost:4000' }));
+  assert.equal(plan.claim, false);
+  assert.equal(plan.ok, false);
+});
+
+/** One of the plan's header entry points, run as a step runs it. */
+function emitted(...args) {
+  const { spawnSync } = require('node:child_process');
+  const result = spawnSync('node', [require('node:path').join(__dirname, '..', 'scripts', 'resolve-plan.js'), ...args], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH,
+      INPUT_APP_HEADERS: 'X-E2E: 1',
+      INPUT_APP_SECRET_HEADERS: 'X-Bypass: s3cret',
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout;
+}
+
+// A claim sends no header anywhere: not to the CLI, and not in a probe of the
+// application either.
+test('claim: neither header entry point emits anything in a claim', () => {
+  for (const flag of ['--secret-header-args', '--header-lines']) {
+    assert.equal(emitted(flag, '--claim=true'), '', flag);
+  }
+  assert.equal(emitted('--secret-header-args', '--claim=false'), '--secret-header\nX-Bypass: s3cret\n');
+  assert.equal(emitted('--header-lines', '--claim=false'), 'X-E2E: 1\nX-Bypass: s3cret\n');
+  // Unset in a step that has no plan output, as the re-verification's.
+  assert.equal(emitted('--header-lines', '--claim='), 'X-E2E: 1\nX-Bypass: s3cret\n');
+  assert.equal(emitted('--secret-header-args'), '--secret-header\nX-Bypass: s3cret\n');
+});
+
+// The probe of a deployed URL is the one place that reads the header lines,
+// and a claim never has such a target.
+test('claim: a claim is a tunnel target, so the deployed URL\'s probe never runs', () => {
+  const plan = resolvePlan(forkRun({ appUrl: 'http://localhost:4000', headers: 'X-E2E: 1' }));
+  assert.equal(plan.claim, true);
+  assert.equal(plan.target.kind, 'tunnel');
 });

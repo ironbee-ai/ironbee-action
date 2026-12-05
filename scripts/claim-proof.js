@@ -4,9 +4,10 @@
 //
 // Only code inside a workflow run can upload an artifact into it, so a random
 // secret whose SHA-256 names an artifact of this run shows the claim comes from
-// it. The secret goes to the platform alone: it is masked before anything else
-// is printed, kept in a file only this user reads, and never in a step output
-// or in the uploaded folder. The artifact's name says nothing about it.
+// it. The secret is kept from everyone outside the run: masked before anything
+// else is printed, in a file only the runner's user reads, and never in a step
+// output or in the uploaded folder. Code inside the run can read it and claim
+// only this run's job with it. The artifact's name says nothing about it.
 
 'use strict';
 
@@ -32,7 +33,13 @@ function main() {
   // First, so no line the runner prints after this can carry it in the clear.
   process.stdout.write(`::add-mask::${proof}\n`);
 
-  const dir = path.join(process.env.RUNNER_TEMP || os.tmpdir(), 'ironbee-claim');
+  // The runner's own temporary directory is the job's. Without one, a fixed
+  // name in the shared one could be anyone's, so the directory is a new one.
+  const dir = process.env.RUNNER_TEMP
+    ? path.join(process.env.RUNNER_TEMP, 'ironbee-claim')
+    : fs.mkdtempSync(path.join(os.tmpdir(), 'ironbee-claim-'));
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
   const artifactDir = path.join(dir, 'artifact');
   fs.mkdirSync(artifactDir, { recursive: true, mode: 0o700 });
 

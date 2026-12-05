@@ -429,3 +429,21 @@ test('claim refusal: a job with no result renders the note, and without the flag
   assert.match(unflagged, /`unavailable`/);
   assert.equal(unflagged.includes('Not verified.'), false);
 });
+
+// A refusal read from a job that exists keeps what every report of a job
+// carries: its console link and its id. One with no job has neither.
+test('claim refusal: a job\'s note keeps its link and id, a refusal with no job has neither', () => {
+  const ended = job({ status: 'failed', error: { type: 'unavailable', message: null } });
+  const report = buildPlatformReport(ended, { ...OPTIONS, claimRefusal: 'unavailable' });
+  assert.match(report, /🔗 \*\*\[View session in IronBee Console\]\(https:\/\/console\.ironbee\.dev\/sessions\/sess-1\)\*\*/);
+  assert.match(report, /Job `job-1` · /);
+  assert.ok(report.indexOf('View session') < report.indexOf('Not verified.'));
+
+  const linked = buildPlatformReport(ended, { ...OPTIONS, claimRefusal: 'unavailable', jobUrl: 'https://console.example/sessions/x' });
+  assert.match(linked, /\(https:\/\/console\.example\/sessions\/x\)/);
+
+  const noJob = buildPlatformReport(null, { ...OPTIONS, claimRefusal: 'not_enabled', jobUrl: 'https://console.example/sessions/x' });
+  assert.equal(noJob.includes('View session'), false);
+  assert.equal(noJob.includes('Job `'), false);
+  assert.match(noJob, /Not verified\./);
+});
