@@ -22,7 +22,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { claimRefusalWords } = require('./read-job');
+const { claimRefusalWords, publicUrlOf } = require('./read-job');
 
 // Shared by both report shapes, so a reader sees one product.
 const HEADER = '## <img src="https://ironbee.ai/favicon.png" width="24" height="24"> IronBee Verification Report';
@@ -176,9 +176,8 @@ function buildPlatformReport(job, options) {
   lines.push(HEADER);
   lines.push('');
 
-  // The job's public page when the project shares its verifications, as read-job.js reads it.
-  const publicUrl = job && typeof job.publicUrl === 'string' && job.publicUrl.length > 0 ? job.publicUrl : '';
-  const link = opts.jobUrl || publicUrl || (host && job && job.attempt ? `https://${host}/sessions/${job.attempt}` : '');
+  // The job's public page when the project shares its verifications, read as read-job.js reads it.
+  const link = opts.jobUrl || publicUrlOf(job) || (host && job && job.attempt ? `https://${host}/sessions/${job.attempt}` : '');
 
   // A fork's claim refused, or its job ended for the account's own reasons: no
   // verdict to badge and nothing that went wrong, so a neutral note in the

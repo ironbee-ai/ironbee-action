@@ -2067,3 +2067,17 @@ test('outcome: with fixing off a local not_applicable is green and keeps nothing
     assert.equal(evaluate(conditionOf(name), { ...values, 'github.event_name': name === 'Create fix PR' ? 'push' : 'pull_request' }), false, name);
   }
 });
+
+// A job link can be the service's answer (the job's public page), so it reaches
+// a script as a value, never as script.
+test('action.yml: no script splices a job link, and the two steps that take one read it from env', () => {
+  assert.deepEqual(STEPS.filter((each) => each.script.includes('outputs.job_url')).map((each) => each.name), []);
+
+  assert.match(header('Fix the reported issues'), /\n\s+JOB_URL: \$\{\{ steps\.job\.outputs\.job_url \}\}\n/);
+  assert.match(step('Fix the reported issues'), /"\$PROMPT_FILE" "\$JOB_URL"/);
+
+  const report = header('Build the verification report');
+  assert.match(report, /\n\s+JOB_URL: \$\{\{ steps\.job-reverified\.outputs\.job_url \|\| steps\.job\.outputs\.job_url \}\}\n/);
+  assert.match(report, /\n\s+EARLIER_JOB_URL: \$\{\{ steps\.job-reverified\.outputs\.job_url && steps\.job\.outputs\.job_url \|\| '' \}\}\n/);
+  assert.match(step('Build the verification report'), /--job-url "\$JOB_URL" \\\n\s+--earlier-job-url "\$EARLIER_JOB_URL"/);
+});
