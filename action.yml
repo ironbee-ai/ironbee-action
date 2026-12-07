@@ -295,7 +295,7 @@ outputs:
     description: 'Verification job id — platform mode only; the last job when a fix was re-verified'
     value: ${{ steps.job-reverified.outputs.job_id || steps.job.outputs.job_id }}
   job_url:
-    description: 'IronBee Console link for the run — platform mode only, and only once the job claimed an attempt'
+    description: 'Link to the run — platform mode only: the public page of the verification when the project shares its verifications, else the IronBee Console session once the job claimed an attempt'
     value: ${{ steps.job-reverified.outputs.job_url || steps.job.outputs.job_url }}
   artifacts_url:
     description: 'Download URL for verification evidence — local mode only; platform evidence lives in the Console'
@@ -1352,12 +1352,14 @@ runs:
         CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude_code_oauth_token }}
         IRONBEE_PROMPT_NONCE: ${{ github.run_id }}-${{ github.run_attempt }}
         VERIFICATION_TYPE: ${{ steps.plan.outputs.verification_type }}
+        # Through the environment: the link can be the service's answer, not this file's.
+        JOB_URL: ${{ steps.job.outputs.job_url }}
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         PROMPT_FILE=.ironbee/fix-prompt.txt
         set +e
         node "${{ github.action_path }}/scripts/build-fix-prompt.js" \
-          .ironbee/artifacts/job.json "$PROMPT_FILE" "${{ steps.job.outputs.job_url }}"
+          .ironbee/artifacts/job.json "$PROMPT_FILE" "$JOB_URL"
         BUILD_CODE=$?
         set -e
 
@@ -1681,8 +1683,11 @@ runs:
       working-directory: ${{ inputs.working_directory }}
       env:
         ACTION_BIN: ${{ steps.node.outputs.path }}
-        # Through the environment: it is the service's text, not this file's.
+        # Through the environment: it is the service's text, not this file's, and
+        # so can the links be.
         FAILURE_MESSAGE: ${{ steps.job.outputs.failure_message }}
+        JOB_URL: ${{ steps.job-reverified.outputs.job_url || steps.job.outputs.job_url }}
+        EARLIER_JOB_URL: ${{ steps.job-reverified.outputs.job_url && steps.job.outputs.job_url || '' }}
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         BODY_FILE="$(pwd)/.ironbee/report.md"
@@ -1693,8 +1698,8 @@ runs:
             --job .ironbee/artifacts/job.json \
             --version "${{ steps.install-cli.outputs.ironbee-version }}" \
             --console "${{ steps.plan.outputs.console_url }}" \
-            --job-url "${{ steps.job-reverified.outputs.job_url || steps.job.outputs.job_url }}" \
-            --earlier-job-url "${{ steps.job-reverified.outputs.job_url && steps.job.outputs.job_url || '' }}" \
+            --job-url "$JOB_URL" \
+            --earlier-job-url "$EARLIER_JOB_URL" \
             --failure-code "${{ steps.job.outputs.failure_code }}" \
             --failure-message "$FAILURE_MESSAGE" \
             --claim-refusal "${{ steps.job.outputs.claim_refusal }}" \

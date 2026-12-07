@@ -22,7 +22,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { claimRefusalWords } = require('./read-job');
+const { claimRefusalWords, jobUrlOf } = require('./read-job');
 
 // Shared by both report shapes, so a reader sees one product.
 const HEADER = '## <img src="https://ironbee.ai/favicon.png" width="24" height="24"> IronBee Verification Report';
@@ -168,7 +168,6 @@ function readJobFile(jobPath) {
 // that could not be created has no job at all, and its report is the failure.
 function buildPlatformReport(job, options) {
   const opts = options || {};
-  const host = consoleHost(opts.consoleUrl);
   const result = (job && job.result) || null;
   const status = result && result.status ? result.status : 'unknown';
   const lines = [];
@@ -176,7 +175,8 @@ function buildPlatformReport(job, options) {
   lines.push(HEADER);
   lines.push('');
 
-  const link = opts.jobUrl || (host && job && job.attempt ? `https://${host}/sessions/${job.attempt}` : '');
+  // Built as read-job.js builds the job's link: the public page when shared, else the session.
+  const link = opts.jobUrl || jobUrlOf(job, opts.consoleUrl);
 
   // A fork's claim refused, or its job ended for the account's own reasons: no
   // verdict to badge and nothing that went wrong, so a neutral note in the
@@ -184,7 +184,7 @@ function buildPlatformReport(job, options) {
   const refusal = result === null ? claimRefusalWords(opts.claimRefusal) : '';
   if (refusal !== '') {
     if (job !== null && link) {
-      lines.push(`🔗 **[View session in IronBee Console](${link})**`);
+      lines.push(`🔗 **[View the verification](${link})**`);
       lines.push('');
     }
     lines.push(`> ℹ️ **Not verified.** ${refusal}`);
@@ -196,14 +196,14 @@ function buildPlatformReport(job, options) {
   }
 
   if (link) {
-    lines.push(`🔗 **[View session in IronBee Console](${link})**`);
+    lines.push(`🔗 **[View the verification](${link})**`);
     // A fix round runs a second verification, and the badge above belongs to
     // that one — so linking only it drops the session that found the issues in
     // the first place. That is the session with the evidence: the failing
     // checks, the screenshots, the traces. The one linked above shows an
     // application that works.
     if (opts.earlierJobUrl && opts.earlierJobUrl !== link) {
-      lines.push(`↳ the verification before the fix: [session](${opts.earlierJobUrl})`);
+      lines.push(`↳ [the verification before the fix](${opts.earlierJobUrl})`);
     }
     lines.push('');
   }
