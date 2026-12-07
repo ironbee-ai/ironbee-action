@@ -660,7 +660,7 @@ nobody validates is a setting that silently did not apply.
 | `verdict` | `pass`, `fail`, `not_applicable`, or `unknown`. The job passes on `pass`, and on `not_applicable` in a run that applied no fix. `not_applicable` means the run verified nothing: the report says so, and in platform mode the job also carries a notice. After a fix it fails the job, since the fix went unverified |
 | `mode` | Where the verification ran: `platform` or `local` |
 | `job_id` | Verification job id — platform mode only |
-| `job_url` | Link to the run — platform mode only. The verification's public page when the project shares its verifications, otherwise the IronBee Console session once the job has started. The report links the same page |
+| `job_url` | Link to the run — platform mode only. The verification's public page when the project shares its verifications and the API answers a plain https address for it, otherwise the IronBee Console session once the job has started. The report links the same page |
 | `artifacts_url` | Download URL for verification evidence — **local mode only**. In platform mode the evidence is captured on the platform and lives in the Console; this output is empty. Empty on GitHub Enterprise Server too, where the artifact version gives no address |
 | `platform_publishes` | `true` when the platform publishes the run on the pull request itself, so the action posted no report comment; `false` otherwise, and always in local mode |
 
