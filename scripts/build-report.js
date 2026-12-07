@@ -176,7 +176,9 @@ function buildPlatformReport(job, options) {
   lines.push(HEADER);
   lines.push('');
 
-  const link = opts.jobUrl || (host && job && job.attempt ? `https://${host}/sessions/${job.attempt}` : '');
+  // The job's public page when the project shares its verifications, as read-job.js reads it.
+  const publicUrl = job && typeof job.publicUrl === 'string' && job.publicUrl.length > 0 ? job.publicUrl : '';
+  const link = opts.jobUrl || publicUrl || (host && job && job.attempt ? `https://${host}/sessions/${job.attempt}` : '');
 
   // A fork's claim refused, or its job ended for the account's own reasons: no
   // verdict to badge and nothing that went wrong, so a neutral note in the
@@ -184,7 +186,7 @@ function buildPlatformReport(job, options) {
   const refusal = result === null ? claimRefusalWords(opts.claimRefusal) : '';
   if (refusal !== '') {
     if (job !== null && link) {
-      lines.push(`🔗 **[View session in IronBee Console](${link})**`);
+      lines.push(`🔗 **[View the verification](${link})**`);
       lines.push('');
     }
     lines.push(`> ℹ️ **Not verified.** ${refusal}`);
@@ -196,7 +198,7 @@ function buildPlatformReport(job, options) {
   }
 
   if (link) {
-    lines.push(`🔗 **[View session in IronBee Console](${link})**`);
+    lines.push(`🔗 **[View the verification](${link})**`);
     // A fix round runs a second verification, and the badge above belongs to
     // that one — so linking only it drops the session that found the issues in
     // the first place. That is the session with the evidence: the failing

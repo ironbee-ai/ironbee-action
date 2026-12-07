@@ -63,7 +63,8 @@ scripts/
                           #   ghe_com / ghes), for `gh` and the artifact steps
   claim-proof.js          # a fork's claim: the masked proof, and the artifact its hash names
   read-job.js             # `ironbee verify --json` output -> verdict / job_id / job_url /
-                          #   failure_code / platform_publishes / claim_refusal
+                          #   failure_code / platform_publishes / claim_refusal; job_url is
+                          #   the job's `publicUrl` when it has one, else the console session
   build-report.js         # report markdown, from artifacts (local) or a job body (platform)
   build-fix-prompt.js     # fix-only prompt built from a failing verdict
   fix-paths.js            # the paths a fix touched: a tree snapshot before it, the diff
@@ -156,7 +157,7 @@ copied into `fallback`.
 
 - `verdict` — `pass` / `fail` / `not_applicable` / `unknown`
 - `mode` — where the verification ran (`platform` / `local`)
-- `job_id`, `job_url` — platform mode only
+- `job_id`, `job_url` — platform mode only. `job_url` is the job's `publicUrl` (its public page, answered when the project shares its verifications) when that is a non-empty string, else the console session link; an older API that leaves the field out reads as none. The report's link is the same one
 - `artifacts_url` — local mode only; platform evidence lives in the Console
 - `platform_publishes` — `true` when the platform publishes the run on the pull request itself; `false` otherwise, and in local mode
 

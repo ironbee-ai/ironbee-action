@@ -295,7 +295,7 @@ outputs:
     description: 'Verification job id — platform mode only; the last job when a fix was re-verified'
     value: ${{ steps.job-reverified.outputs.job_id || steps.job.outputs.job_id }}
   job_url:
-    description: 'IronBee Console link for the run — platform mode only, and only once the job claimed an attempt'
+    description: 'Link to the run — platform mode only: the public page of the verification when the project shares its verifications, else the IronBee Console session once the job claimed an attempt'
     value: ${{ steps.job-reverified.outputs.job_url || steps.job.outputs.job_url }}
   artifacts_url:
     description: 'Download URL for verification evidence — local mode only; platform evidence lives in the Console'

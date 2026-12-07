@@ -121,7 +121,7 @@ test('the job id is in the footer when there is one', () => {
 test('a job that never claimed an attempt renders without a link', () => {
   const report = buildPlatformReport(job({ attempt: undefined, result: { status: 'pass' } }), OPTIONS);
 
-  assert.equal(report.includes('View session in IronBee Console'), false);
+  assert.equal(report.includes('View the verification'), false);
   assert.match(report, /Job `job-1`/);
 });
 
@@ -132,6 +132,21 @@ test('an explicit job url wins over the one built from the attempt', () => {
   });
 
   assert.match(report, /https:\/\/console\.example\.com\/sessions\/other/);
+});
+
+const PUBLIC = 'https://console.ironbee.dev/share/verifications/job-1';
+
+test('a shared job links its public page when no job url was given', () => {
+  const report = buildPlatformReport(job({ result: { status: 'pass' }, publicUrl: PUBLIC }), OPTIONS);
+
+  assert.match(report, /🔗 \*\*\[View the verification\]\(https:\/\/console\.ironbee\.dev\/share\/verifications\/job-1\)\*\*/);
+  assert.equal(report.includes('/sessions/'), false);
+});
+
+test('an empty public page reads as none, and the session is linked', () => {
+  const report = buildPlatformReport(job({ result: { status: 'pass' }, publicUrl: '' }), OPTIONS);
+
+  assert.match(report, /\(https:\/\/console\.ironbee\.dev\/sessions\/sess-1\)/);
 });
 
 test('a refusal marker is surfaced rather than hidden behind the verdict', () => {
@@ -435,15 +450,15 @@ test('claim refusal: a job with no result renders the note, and without the flag
 test('claim refusal: a job\'s note keeps its link and id, a refusal with no job has neither', () => {
   const ended = job({ status: 'failed', error: { type: 'unavailable', message: null } });
   const report = buildPlatformReport(ended, { ...OPTIONS, claimRefusal: 'unavailable' });
-  assert.match(report, /🔗 \*\*\[View session in IronBee Console\]\(https:\/\/console\.ironbee\.dev\/sessions\/sess-1\)\*\*/);
+  assert.match(report, /🔗 \*\*\[View the verification\]\(https:\/\/console\.ironbee\.dev\/sessions\/sess-1\)\*\*/);
   assert.match(report, /Job `job-1` · /);
-  assert.ok(report.indexOf('View session') < report.indexOf('Not verified.'));
+  assert.ok(report.indexOf('View the verification') < report.indexOf('Not verified.'));
 
   const linked = buildPlatformReport(ended, { ...OPTIONS, claimRefusal: 'unavailable', jobUrl: 'https://console.example/sessions/x' });
   assert.match(linked, /\(https:\/\/console\.example\/sessions\/x\)/);
 
   const noJob = buildPlatformReport(null, { ...OPTIONS, claimRefusal: 'not_enabled', jobUrl: 'https://console.example/sessions/x' });
-  assert.equal(noJob.includes('View session'), false);
+  assert.equal(noJob.includes('View the verification'), false);
   assert.equal(noJob.includes('Job `'), false);
   assert.match(noJob, /Not verified\./);
 });
