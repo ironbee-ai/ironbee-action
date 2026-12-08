@@ -1178,7 +1178,7 @@ function platformCall(env) {
     'printf \'proof=%s\\n\' "${IRONBEE_CLAIM_PROOF:-}"',
     '',
   ].join('\n'), { mode: 0o755 });
-  runPiece('Run platform verification', 'ARGS=()', 'EXIT_CODE=$?', { 'github.action_path': ROOT }, dir, {
+  runPiece('Run platform verification', 'ARGS=()', 'EXIT_CODE=$?', { 'github.action_path': ROOT, 'steps.plan.outputs.target_port': '3000' }, dir, {
     PATH: `${bin}${path.delimiter}${process.env.PATH}`,
     CLI_ARGS: '--port\n3000\n--pr\n7\n--json',
     USER_PROMPT: '',
@@ -1478,7 +1478,7 @@ test("start: a job with no Node.js of its own leaves the application's commands 
 // scripts around it are the action's.
 test("re-verify: the restart runs on the job's own Node.js, the action's own calls on the action's", () => {
   const w = nodeWorld();
-  runPiece('Re-verify after the fix', 'if [ -n "$API_URL_OVERRIDE" ]', null, { 'github.action_path': ROOT }, w.work, {
+  runPiece('Re-verify after the fix', 'if [ -n "$API_URL_OVERRIDE" ]', null, { 'github.action_path': ROOT, 'steps.plan.outputs.target_port': '3000' }, w.work, {
     ...w.env,
     PATH: w.jobPath,
     API_URL_OVERRIDE: '',
@@ -2131,15 +2131,16 @@ test('action.yml: the start command\'s exit status lands where watch-app.js read
 });
 
 test('action.yml: the CLI runs under watch-app.js only for the application this action started', () => {
+  // The port reaches the step's script alone: in an environment it would
+  // reach the restarted application too, as a name it may well read.
   for (const name of ['Run platform verification', 'Re-verify after the fix']) {
-    assert.match(header(name), /\n\s+APP_PORT: \$\{\{ steps\.plan\.outputs\.target_port \}\}\n/, name);
+    assert.doesNotMatch(header(name), /\n\s+[A-Z_]*PORT: /, name);
   }
   assert.match(step('Run platform verification'),
-    /if \[ -n "\$APP_PORT" \]; then\n\s+node "\$\{\{ github\.action_path \}\}\/scripts\/watch-app\.js" --port "\$APP_PORT" --output \.ironbee\/raw-output\.txt \\\n\s+-- ironbee verify run "\$VERIFICATION_TYPE" "\$\{ARGS\[@\]\}"\n\s+else\n\s+ironbee verify run "\$VERIFICATION_TYPE" "\$\{ARGS\[@\]\}" > \.ironbee\/raw-output\.txt\n\s+fi\n\s+EXIT_CODE=\$\?/);
+    /WATCH_PORT="\$\{\{ steps\.plan\.outputs\.target_port \}\}"\n\s+set \+e\n\s+if \[ -n "\$WATCH_PORT" \]; then\n\s+node "\$\{\{ github\.action_path \}\}\/scripts\/watch-app\.js" --port "\$WATCH_PORT" --output \.ironbee\/raw-output\.txt \\\n\s+-- ironbee verify run "\$VERIFICATION_TYPE" "\$\{ARGS\[@\]\}"\n\s+else\n\s+ironbee verify run "\$VERIFICATION_TYPE" "\$\{ARGS\[@\]\}" > \.ironbee\/raw-output\.txt\n\s+fi\n\s+EXIT_CODE=\$\?/);
   // The restart is watched only where the action started the application itself.
   const reverify = step('Re-verify after the fix');
-  assert.match(reverify, /WATCH_PORT=''\n\s+if \[ -n "\$APP_RESTART_COMMAND" \]; then/);
-  assert.match(reverify, /echo \$! > \.ironbee\/app\.pid\n\s+set \+m\n\s+WATCH_PORT="\$APP_PORT"\n\s+fi/);
+  assert.match(reverify, /echo \$! > \.ironbee\/app\.pid\n\s+set \+m\n\s+fi\n(\s+#[^\n]*\n)*\s+WATCH_PORT=''\n\s+if \[ -z "\$APP_RESTART_COMMAND" \]; then\n\s+WATCH_PORT="\$\{\{ steps\.plan\.outputs\.target_port \}\}"\n\s+fi\n/);
   assert.equal(reverify.match(/WATCH_PORT=/g).length, 2);
   assert.match(reverify,
     /if \[ -n "\$WATCH_PORT" \]; then\n\s+PATH="\$ACTION_PATH" node "\$\{\{ github\.action_path \}\}\/scripts\/watch-app\.js" --port "\$WATCH_PORT" --output \.ironbee\/raw-output\.txt \\\n\s+-- ironbee verify run "\$VERIFICATION_TYPE" "\$\{ARGS\[@\]\}"\n\s+else\n\s+PATH="\$ACTION_PATH" ironbee verify run "\$VERIFICATION_TYPE" "\$\{ARGS\[@\]\}" > \.ironbee\/raw-output\.txt\n\s+fi\n\s+EXIT_CODE=\$\?/);
@@ -2158,14 +2159,16 @@ function watchedPlatformRun({ status, later, log, cliSeconds }) {
   fs.writeFileSync(path.join(dir, WATCH.LOG_FILE), log);
   const cli = waitingCli(cliSeconds);
   const started = Date.now();
-  const printed = runPiece('Run platform verification', 'ARGS=()', 'EXIT_CODE=$?', { 'github.action_path': ROOT }, dir, {
+  const printed = runPiece('Run platform verification', 'ARGS=()', 'EXIT_CODE=$?', {
+    'github.action_path': ROOT,
+    'steps.plan.outputs.target_port': String(closedPort()),
+  }, dir, {
     PATH: `${cli.bin}${path.delimiter}${process.env.PATH}`,
     CLI_ARGS: '--port\n3000\n--json',
     USER_PROMPT: '',
     INPUT_APP_SECRET_HEADERS: '',
     CLAIM: 'false',
     VERIFICATION_TYPE: 'web',
-    APP_PORT: String(closedPort()),
     STUB_APP_STATUS: later === undefined ? '' : String(later),
   }, 'echo "code=$?"');
   return {
@@ -2209,18 +2212,20 @@ function watchedReverify(env, cliSeconds) {
   // What the first start left: an application that has since exited with an error.
   fs.writeFileSync(path.join(dir, WATCH.EXIT_FILE), '1\n');
   const cli = waitingCli(cliSeconds);
-  const printed = runPiece('Re-verify after the fix', 'if [ -n "$API_URL_OVERRIDE" ]', 'EXIT_CODE=$?', { 'github.action_path': ROOT }, dir, {
+  const printed = runPiece('Re-verify after the fix', 'if [ -n "$API_URL_OVERRIDE" ]', 'EXIT_CODE=$?', {
+    'github.action_path': ROOT,
+    'steps.plan.outputs.target_port': String(closedPort()),
+  }, dir, {
     ACTION_BIN: cli.bin,
     API_URL_OVERRIDE: '',
     CLI_ARGS: '--port\n3000\n--json',
     INPUT_APP_SECRET_HEADERS: '',
     USER_PROMPT: '',
     APP_BUILD_COMMAND: '',
-    APP_PORT: String(closedPort()),
     VERIFICATION_TYPE: 'web',
     ...env,
   }, 'echo "code=$?"');
-  return { printed, output: fs.readFileSync(path.join(dir, '.ironbee', 'raw-output.txt'), 'utf8'), notes: cli.notes() };
+  return { dir, printed, output: fs.readFileSync(path.join(dir, '.ironbee', 'raw-output.txt'), 'utf8'), notes: cli.notes() };
 }
 
 test('re-verification: the action\'s own restart is watched as the first start was', () => {
@@ -2239,4 +2244,15 @@ test('re-verification: an app_restart_command is not watched', () => {
   assert.match(run.printed, /^code=0$/m);
   assert.equal(run.notes, '');
   assert.equal(run.output, '{"id":"j1"}\n');
+});
+
+// The restarted application sees the job's environment as the first start did:
+// nothing of the watch, and a port variable of its own left as it was.
+test('re-verification: the restarted application gets no port of the action\'s', () => {
+  const run = watchedReverify({ APP_RESTART_COMMAND: '', APP_PORT: '8081', APP_START_COMMAND: 'env > app-env.txt; sleep 30' }, 2);
+  waitFor(() => fs.existsSync(path.join(run.dir, 'app-env.txt')));
+  const seen = fs.readFileSync(path.join(run.dir, 'app-env.txt'), 'utf8');
+  assert.match(seen, /^APP_PORT=8081$/m);
+  assert.doesNotMatch(seen, /^WATCH_PORT=/m);
+  spawnSync('bash', ['-c', `kill -- -"$(cat ${quote(path.join(run.dir, '.ironbee', 'app.pid'))})"`]);
 });
