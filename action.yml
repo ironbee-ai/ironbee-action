@@ -415,6 +415,7 @@ runs:
         ACTION_BIN: ${{ steps.node.outputs.path }}
         COMMENT_BODY: ${{ github.event.comment.body }}
         COMMAND_NAME: ${{ inputs.verification_command }}
+        USER_CONTEXT: ${{ inputs.verification_context }}
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         node "${{ github.action_path }}/scripts/parse-command.js"

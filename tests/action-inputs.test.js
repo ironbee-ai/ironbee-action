@@ -262,7 +262,13 @@ test('action.yml: every step that sends the prompt sends the context, never the 
   for (const text of steps) {
     assert.match(text, /\n {8}USER_CONTEXT: \$\{\{ inputs\.verification_context \}\}\n/, text.split('\n')[0]);
   }
-  assert.equal(ACTION.split('\n').filter((line) => line.includes('USER_CONTEXT:')).length, 3);
+  // And the parser, which judges a comment's focus with the context it goes with.
+  assert.match(header('Read the comment command'), /\n {8}USER_CONTEXT: \$\{\{ inputs\.verification_context \}\}\n/);
+  const uses = ACTION.split('\n').filter((line) => line.includes('USER_CONTEXT:'));
+  assert.equal(uses.length, 4);
+  for (const line of uses) {
+    assert.match(line, /USER_CONTEXT: \$\{\{ inputs\.verification_context \}\}$/, line.trim());
+  }
 });
 
 // ─── Step bodies ─────────────────────────────────────────────────────────────

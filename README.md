@@ -200,7 +200,9 @@ the command line is the prompt.
 A comment's prompt replaces `verification_prompt` for that run.
 `verification_context` is sent with it all the same, so the notes every run needs
 (how to sign in, what is switched off) stay when a comment narrows the focus —
-see [Notes about the environment](#notes-about-the-environment).
+see [Notes about the environment](#notes-about-the-environment). A comment's
+prompt that passes the platform's 4,000 characters together with the context is
+answered with the reason, as a malformed command is.
 
 The command must be the first non-quoted line of the comment, so a comment that
 merely discusses it, or a reply that quotes it, starts nothing.
