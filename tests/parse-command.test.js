@@ -124,6 +124,22 @@ test('a prompt exactly at the cap is accepted', () => {
   assert.equal(parse(`/ironbee-verify ${'a'.repeat(PROMPT_MAX_CHARS)}`).ok, true);
 });
 
+// The focus is sent with verification_context, so the two are judged together,
+// as the platform step judges them, and the commenter is answered here.
+test('a focus that passes the cap only with the context is refused, naming the context', () => {
+  const context = 'Sign in as demo@example.com with the password in the login hint.';
+  const focus = 'a'.repeat(PROMPT_MAX_CHARS - 20);
+
+  const parsed = parseCommand({ body: `/ironbee-verify ${focus}`, command: COMMAND, context });
+  assert.equal(parsed.ok, false);
+  assert.match(parsed.error, /^the prompt and verification_context together come to \d+ characters, and the platform takes at most 4000: shorten either\.$/);
+
+  assert.equal(parseCommand({ body: `/ironbee-verify ${focus}`, command: COMMAND }).ok, true);
+  assert.equal(parseCommand({ body: '/ironbee-verify check the cart', command: COMMAND, context }).ok, true);
+  // No focus sends the workflow's own prompt, which the platform step judges.
+  assert.equal(parseCommand({ body: '/ironbee-verify', command: COMMAND, context: 'c'.repeat(PROMPT_MAX_CHARS + 1) }).ok, true);
+});
+
 // ─── The acknowledgement ─────────────────────────────────────────────────────
 
 test('the acknowledgement states what was understood', () => {

@@ -254,6 +254,23 @@ test('action.yml: the command\'s prompt takes precedence over the configured one
   }
 });
 
+// The context is what a comment's focus must not take away: every step that
+// sends a prompt sends it, read from the input alone.
+test('action.yml: every step that sends the prompt sends the context, never the comment\'s', () => {
+  const steps = ACTION.split('\n    - name: ').filter((text) => text.includes('USER_PROMPT:'));
+  assert.equal(steps.length, 3);
+  for (const text of steps) {
+    assert.match(text, /\n {8}USER_CONTEXT: \$\{\{ inputs\.verification_context \}\}\n/, text.split('\n')[0]);
+  }
+  // And the parser, which judges a comment's focus with the context it goes with.
+  assert.match(header('Read the comment command'), /\n {8}USER_CONTEXT: \$\{\{ inputs\.verification_context \}\}\n/);
+  const uses = ACTION.split('\n').filter((line) => line.includes('USER_CONTEXT:'));
+  assert.equal(uses.length, 4);
+  for (const line of uses) {
+    assert.match(line, /USER_CONTEXT: \$\{\{ inputs\.verification_context \}\}$/, line.trim());
+  }
+});
+
 // ─── Step bodies ─────────────────────────────────────────────────────────────
 
 /** One step, from its `- name:` to the next step's. */
@@ -1765,13 +1782,13 @@ test('local run: an API turns the backend DevTools on and the browser off, last 
   assert.deepEqual(overridden.backend.additionalVerifyPatterns, ['api/**']);
 });
 
-/** The local prompt for `type`, on a pull request. */
-function localPrompt(type) {
+/** The local prompt for `type`, on a pull request, or on the `event` and `env` given. */
+function localPrompt(type, env = {}, event = 'pull_request') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prompt-'));
   const output = path.join(dir, 'output');
   fs.writeFileSync(output, '');
   runPiece('Build verification prompt', 'ARTIFACTS_DIR=', null, {
-    'github.event_name': 'pull_request',
+    'github.event_name': event,
     'github.sha': 'a'.repeat(40),
     'inputs.app_install_command': '',
     'inputs.app_build_command': '',
@@ -1786,11 +1803,139 @@ function localPrompt(type) {
     CAN_FIX: 'false',
     APP_PORT: '3000',
     USER_PROMPT: '',
+    USER_CONTEXT: '',
     DIFF_BASE: '',
     VERIFICATION_TYPE: type,
+    ...env,
   });
-  return fs.readFileSync(output, 'utf8');
+  // The run's own directory, named alike, so two runs' prompts compare.
+  return fs.readFileSync(output, 'utf8').split(dir).join('<dir>');
 }
+
+const CONTEXT = 'Sign in as demo@example.com with the password in the login hint.\nPayments are switched off here.';
+
+// One local session verifies, fixes and verifies again, so the context in its
+// prompt reaches the re-verification too.
+test('local run: the context is its own section, beside a configured prompt or a comment\'s focus', () => {
+  const configured = localPrompt('web', { USER_PROMPT: 'Focus on the checkout', USER_CONTEXT: CONTEXT });
+  assert.match(configured, new RegExp(`\\n## Environment under test\\n${CONTEXT}\\n\\n## Evidence\\n`));
+  assert.match(configured, /\n## Additional Instructions\nFocus on the checkout\n\n## Task\n/);
+
+  const focused = localPrompt('web', { USER_PROMPT: 'check the coupon flow', USER_CONTEXT: CONTEXT }, 'issue_comment');
+  assert.match(focused, new RegExp(`\\n## Environment under test\\n${CONTEXT}\\n`));
+  assert.match(focused, /\n## Additional Instructions\ncheck the coupon flow\n/);
+
+  const alone = localPrompt('web', { USER_CONTEXT: CONTEXT });
+  assert.match(alone, new RegExp(`\\n## Environment under test\\n${CONTEXT}\\n`));
+  assert.doesNotMatch(alone, /Additional Instructions/);
+
+  // Trimmed, as the platform's text is.
+  assert.equal(localPrompt('web', { USER_CONTEXT: `\n  ${CONTEXT} \n\n` }), alone);
+});
+
+test('local run: an empty context adds nothing to the prompt', () => {
+  const before = localPrompt('web', { USER_PROMPT: 'Focus on the checkout' });
+  for (const USER_CONTEXT of ['', ' \n ']) {
+    assert.equal(localPrompt('web', { USER_PROMPT: 'Focus on the checkout', USER_CONTEXT }), before);
+  }
+  assert.doesNotMatch(before, /Environment under test/);
+});
+
+/** The prompt file the platform run hands the CLI, and the arguments that name it. */
+function platformPrompt(env) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'platform-prompt-'));
+  fs.mkdirSync(path.join(dir, '.ironbee'));
+  const args = runPiece(
+    'Run platform verification',
+    '# Through a file, never a shell word',
+    '# The application this action started is watched',
+    { 'github.action_path': ROOT },
+    dir,
+    { USER_PROMPT: '', USER_CONTEXT: '', ...env },
+    'printf "args=%s\\n" "${ARGS[*]:-}"',
+  );
+  const file = path.join(dir, '.ironbee', 'prompt.txt');
+  return { args, prompt: fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null };
+}
+
+test('platform run: the context goes with the prompt, a comment\'s focus, or alone', () => {
+  // A comment's focus reaches the step as USER_PROMPT, in place of the
+  // configured prompt; the context reaches it beside either.
+  for (const USER_PROMPT of ['Focus on the checkout', 'check the coupon flow']) {
+    const run = platformPrompt({ USER_PROMPT, USER_CONTEXT: CONTEXT });
+    assert.equal(run.prompt, `${USER_PROMPT}\n\nAbout the environment under test:\n${CONTEXT}\n`);
+    assert.equal(run.args, 'args=--prompt-file .ironbee/prompt.txt\n');
+  }
+  const alone = platformPrompt({ USER_CONTEXT: CONTEXT });
+  assert.equal(alone.prompt, `About the environment under test:\n${CONTEXT}\n`);
+  assert.equal(alone.args, 'args=--prompt-file .ironbee/prompt.txt\n');
+});
+
+test('platform run: an empty context sends the prompt as before, and nothing without one', () => {
+  for (const USER_CONTEXT of ['', ' \n ']) {
+    const prompted = platformPrompt({ USER_PROMPT: '  Focus on the checkout\n', USER_CONTEXT });
+    assert.equal(prompted.prompt, '  Focus on the checkout\n\n');
+    assert.equal(prompted.args, 'args=--prompt-file .ironbee/prompt.txt\n');
+
+    const none = platformPrompt({ USER_CONTEXT });
+    assert.equal(none.prompt, null);
+    assert.equal(none.args, 'args=\n');
+  }
+});
+
+// The platform would refuse the text at create; the step stops before the CLI,
+// naming the context, and hands it no file.
+test('platform run: a prompt and context over the platform\'s cap stop the step before the CLI', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'platform-prompt-'));
+  fs.mkdirSync(path.join(dir, '.ironbee'));
+  assert.throws(
+    () => runPiece(
+      'Run platform verification',
+      '# Through a file, never a shell word',
+      '# The application this action started is watched',
+      { 'github.action_path': ROOT },
+      dir,
+      { USER_PROMPT: 'p'.repeat(3500), USER_CONTEXT: CONTEXT.repeat(10) },
+      'echo reached the CLI',
+    ),
+    (error) => /::error::the prompt and verification_context together come to \d+ characters/.test(error.stdout)
+      && !error.stdout.includes('reached the CLI'),
+  );
+  assert.equal(fs.existsSync(path.join(dir, '.ironbee', 'prompt.txt')), false);
+});
+
+/** The re-verification's prompt file, after a fix round that wrote `summary`. */
+function reverifyPrompt(env, summary) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reverify-prompt-'));
+  fs.mkdirSync(path.join(dir, '.ironbee'));
+  fs.writeFileSync(path.join(dir, '.ironbee', 'fix-summary.txt'), summary);
+  const args = runPiece(
+    'Re-verify after the fix',
+    '# The caller\'s own prompt and context',
+    'set +e',
+    { 'github.action_path': ROOT },
+    dir,
+    { ACTION_PATH: process.env.PATH, USER_PROMPT: '', USER_CONTEXT: '', ...env },
+    'printf "args=%s\\n" "${ARGS[*]:-}"',
+  );
+  const file = path.join(dir, '.ironbee', 'reverify-prompt.txt');
+  return { args, prompt: fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null };
+}
+
+test('platform run: the re-verification carries the context, then the fix round\'s account', () => {
+  const run = reverifyPrompt({ USER_PROMPT: 'check the coupon flow', USER_CONTEXT: CONTEXT }, 'Fixed the discount check.\n');
+  assert.match(run.prompt, new RegExp(`^check the coupon flow\\n\\nAbout the environment under test:\\n${CONTEXT}\\n\\nFixes have already been applied`));
+  assert.match(run.prompt, /\nFixed the discount check\.\n$/);
+  // The script names the file it wrote on its output, before the arguments.
+  assert.ok(run.args.endsWith('args=--prompt-file .ironbee/reverify-prompt.txt\n'), run.args);
+
+  const alone = reverifyPrompt({ USER_CONTEXT: CONTEXT }, 'Fixed the discount check.\n');
+  assert.match(alone.prompt, new RegExp(`^About the environment under test:\\n${CONTEXT}\\n\\nFixes have already been applied`));
+
+  const plain = reverifyPrompt({ USER_PROMPT: 'check the coupon flow' }, 'Fixed the discount check.\n');
+  assert.match(plain.prompt, /^check the coupon flow\n\nFixes have already been applied/);
+  assert.doesNotMatch(plain.prompt, /environment under test/);
+});
 
 test('local run: an API\'s prompt says it is verified by calling it, and asks for no screenshots', () => {
   const api = localPrompt('api');
@@ -1851,18 +1996,18 @@ test('reachability: an API that refuses a call without credentials is a warning,
 test('reachability: an API\'s credentials advice follows the engine', () => {
   const platform = probeAnswering('401', 'api', 'platform');
   assert.equal(platform.status, 0);
-  assert.match(platform.stdout, /^::warning::https:\/\/api\.example\.com answers 401\. If the API needs credentials, give the platform them in app_secret_headers, or say in verification_prompt how to obtain them\.$/m);
+  assert.match(platform.stdout, /^::warning::https:\/\/api\.example\.com answers 401\. If the API needs credentials, give the platform them in app_secret_headers, or say in verification_context how to obtain them\.$/m);
 
   const local = probeAnswering('403', 'api', 'local');
   assert.equal(local.status, 0);
-  assert.match(local.stdout, /^::warning::https:\/\/api\.example\.com answers 403\. If the API needs credentials, say in verification_prompt how the agent obtains them\.$/m);
+  assert.match(local.stdout, /^::warning::https:\/\/api\.example\.com answers 403\. If the API needs credentials, say in verification_context how the agent obtains them\.$/m);
   assert.doesNotMatch(local.stdout, /app_secret_headers|app_headers|platform/);
 });
 
 // Headers the request carried were refused already, so pointing at them again
 // is no advice. Decided by what was sent: only the platform's check sends them.
 test('reachability: an API that refuses the headers given is told to check them', () => {
-  const carried = 'with the headers given. Check that the credentials in them are valid for this API, or say in verification_prompt how to obtain them.';
+  const carried = 'with the headers given. Check that the credentials in them are valid for this API, or say in verification_context how to obtain them.';
   for (const headers of [
     { INPUT_APP_SECRET_HEADERS: 'Authorization: Bearer expired' },
     { INPUT_APP_SECRET_HEADERS: 'Authorization: Bearer expired', INPUT_APP_HEADERS: 'X-Tenant: acme' },
@@ -1875,7 +2020,7 @@ test('reachability: an API that refuses the headers given is told to check them'
 
   // None configured, or plain ones alone, which carry no credentials: the
   // platform's advice as before.
-  const noCredentials = /^::warning::https:\/\/api\.example\.com answers 403\. If the API needs credentials, give the platform them in app_secret_headers, or say in verification_prompt how to obtain them\.$/m;
+  const noCredentials = /^::warning::https:\/\/api\.example\.com answers 403\. If the API needs credentials, give the platform them in app_secret_headers, or say in verification_context how to obtain them\.$/m;
   assert.match(probeAnswering('403', 'api', 'platform').stdout, noCredentials);
   const plainOnly = probeAnswering('403', 'api', 'platform', { INPUT_APP_HEADERS: 'X-Tenant: acme' });
   assert.match(plainOnly.stdout, noCredentials);
@@ -1883,7 +2028,7 @@ test('reachability: an API that refuses the headers given is told to check them'
 
   // Configured, but the local engine's check sends none: the local advice.
   const local = probeAnswering('401', 'api', 'local', { INPUT_APP_SECRET_HEADERS: 'Authorization: Bearer x' });
-  assert.match(local.stdout, /^::warning::https:\/\/api\.example\.com answers 401\. If the API needs credentials, say in verification_prompt how the agent obtains them\.$/m);
+  assert.match(local.stdout, /^::warning::https:\/\/api\.example\.com answers 401\. If the API needs credentials, say in verification_context how the agent obtains them\.$/m);
   assert.doesNotMatch(local.stdout, /with the headers given/);
 });
 

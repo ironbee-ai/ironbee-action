@@ -17,8 +17,8 @@
  * to the caller's branch.
  */
 
-/** Mirrors the platform's own prompt cap, so an over-long one is refused here rather than at create. */
-const PROMPT_MAX_CHARS = 4000;
+/** The platform's own prompt cap, so an over-long one is refused here rather than at create. */
+const { buildVerifyPrompt, overCap, PROMPT_MAX_CHARS } = require('./build-verify-prompt');
 
 /** Every option the command understands. Unknown ones are refused, never treated as prose. */
 const KNOWN_FLAGS = ['--fix'];
@@ -100,7 +100,7 @@ function scanFlags(rest) {
  * with the reason, because a typed `--` says the author meant an option and
  * silently reading it as prose would hide the typo), and a parsed command.
  */
-function parseCommand({ body, command }) {
+function parseCommand({ body, command, context }) {
   const name = String(command || '').trim();
   if (name === '') {
     throw new Error('parseCommand needs the command name');
@@ -135,6 +135,12 @@ function parseCommand({ body, command }) {
       error: `the prompt is ${String(prompt.length)} characters; the limit is ${String(PROMPT_MAX_CHARS)}.`,
     };
   }
+  // The focus goes with verification_context, so the two are judged as the
+  // platform step judges them. An empty focus sends the workflow's own prompt.
+  const refusal = prompt === '' ? null : overCap(buildVerifyPrompt({ userPrompt: prompt, userContext: context }), context);
+  if (refusal !== null) {
+    return { matched: true, ok: false, error: `${refusal}.` };
+  }
 
   return { matched: true, ok: true, fix: scanned.flags.fix, prompt };
 }
@@ -164,6 +170,7 @@ function main() {
   const parsed = parseCommand({
     body: process.env.COMMENT_BODY,
     command: process.env.COMMAND_NAME || '/ironbee-verify',
+    context: process.env.USER_CONTEXT,
   });
 
   const outputs = [

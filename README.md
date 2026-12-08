@@ -60,11 +60,11 @@ runner, and both run in either mode.
 - **A deployed API that answers 401 or 403** to the action's first request is a
   warning, not a refusal: an API that needs credentials says so, where a web
   application would be showing a login page. On the platform, give the run the
-  credentials in `app_secret_headers`, or say in `verification_prompt` how to
+  credentials in `app_secret_headers`, or say in `verification_context` how to
   obtain them. The request carries the headers you gave, so a 401 or 403 that
   answers `app_secret_headers` says to check that their credentials are valid
   for the API. Plain `app_headers` carry no credentials. On
-  this runner the headers do nothing, so say it in `verification_prompt`.
+  this runner the headers do nothing, so say it in `verification_context`.
 
 ## What a run does
 
@@ -196,6 +196,13 @@ one and everything after it is the instruction for the agent. That is what makes
 bare `fix` is an ordinary English verb, and reading it as a flag would apply
 changes nobody asked for. A multi-line comment works too — the whole body below
 the command line is the prompt.
+
+A comment's prompt replaces `verification_prompt` for that run.
+`verification_context` is sent with it all the same, so the notes every run needs
+(how to sign in, what is switched off) stay when a comment narrows the focus —
+see [Notes about the environment](#notes-about-the-environment). A comment's
+prompt that passes the platform's 4,000 characters together with the context is
+answered with the reason, as a malformed command is.
 
 The command must be the first non-quoted line of the comment, so a comment that
 merely discusses it, or a reply that quotes it, starts nothing.
@@ -330,8 +337,8 @@ What a claimed run does:
   run only for IronBee, so nobody outside the run sees it. Code inside the run,
   the pull request's own included, can read it, and gains nothing by it: it
   claims only that run's own verification.
-- It runs the verification as usual. `verification_prompt` reaches the agent as
-  notes that came with the run.
+- It runs the verification as usual. `verification_prompt` and
+  `verification_context` reach the agent as notes that came with the run.
 - The job is the repository's own project, bound to the pull request, with no
   environment and no headers. `ironbee_project`, `ironbee_environment`,
   `ironbee_bind_repository`, `app_headers`, `app_secret_headers` and fixing do
@@ -516,6 +523,33 @@ round, runs the commands it chooses itself on the action's Node.js.
     claude_code_max_turns: '30'
 ```
 
+### Notes about the environment
+
+`verification_prompt` says what to check, and a comment's prompt replaces it.
+`verification_context` says what the environment under test is like, and is sent
+with every run: beside `verification_prompt`, beside a comment's prompt, and on
+its own when there is no prompt, in platform and local mode, in the first
+verification and in the re-verification after a fix. Put there what every run
+needs to know, such as how to sign in:
+
+```yaml
+- uses: ironbee-ai/ironbee-action@v1
+  with:
+    ironbee_api_key: ${{ secrets.IRONBEE_API_KEY }}
+    verification_prompt: 'Focus on the checkout flow and payment form validation'
+    verification_context: |
+      Sign in as demo@example.com with the password shown on the login page.
+      Payments run against the sandbox, and email sending is switched off.
+```
+
+A comment `/ironbee-verify check the coupon flow` then verifies the coupon flow,
+and the agent still knows how to sign in. On the platform the two are sent as one
+text, the context under its own heading after the prompt, and the platform takes
+up to 4,000 characters of it: a prompt and a context that together pass that stop
+the run before the platform is asked, with an error that says so. On this runner
+the context is a section of its own in the agent's prompt. Empty, the default,
+sends exactly what a run sent before.
+
 ### With OAuth Token
 
 ```yaml
@@ -629,6 +663,7 @@ For any IronBee CLI setting not exposed as a dedicated input, pass a JSON object
 | **What to verify, and what to do about it** | | | |
 | `verification_type` | No | `web` | `web` verifies a web application in a browser, `api` an API by calling it (HTTP, GraphQL, gRPC, WebSocket). Both modes take either. On this runner `api` turns the backend DevTools on and the browser off, and installs no browser. See [A web application or an API](#a-web-application-or-an-api) |
 | `verification_prompt` | No | | Additional instructions for the verification agent. Reaches whichever engine runs |
+| `verification_context` | No | | Notes about the environment under test that every run needs, such as how to sign in or what is switched off. Sent beside the prompt in every verification and re-verification, whether the prompt is `verification_prompt`, a comment's or none. Reaches whichever engine runs. See [Notes about the environment](#notes-about-the-environment) |
 | `verification_apply_fix` | No | `true` | Apply fixes for the issues a failing verification reports. Needs an Anthropic credential; without one the run verifies and reports only |
 | **Application under test** | | | |
 | `app_install_command` | No | | Command to install dependencies |
@@ -710,7 +745,7 @@ Console.
 
 One fix round per run, and a re-verification only where it can mean something.
 
-A **tunnelled** target is re-verified: the application is restarted with the fixed code and a second verification runs. A **deployed URL** is not — the deployment still serves the code that was deployed, so a second run would verify the same bytes and report a result unrelated to the fix. There the loop closes when the fix is deployed and the workflow runs again.
+A **tunnelled** target is re-verified: the application is restarted with the fixed code and a second verification runs, with the same prompt and `verification_context` as the first. A **deployed URL** is not — the deployment still serves the code that was deployed, so a second run would verify the same bytes and report a result unrelated to the fix. There the loop closes when the fix is deployed and the workflow runs again.
 
 A fix is committed, or opened as a pull request, only when the verification after it passed. One that ends in `fail`, `unknown` or `not_applicable`, or does not run, keeps the fix out, and a `not_applicable` after a fix fails the job: the fix was not verified. On a deployed URL, where no verification can follow the fix, the fix lands as before. The local engine follows the same rule with its own last verdict.
 
