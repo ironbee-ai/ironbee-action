@@ -17,8 +17,8 @@
  * to the caller's branch.
  */
 
-/** Mirrors the platform's own prompt cap, so an over-long one is refused here rather than at create. */
-const PROMPT_MAX_CHARS = 4000;
+/** The platform's own prompt cap, so an over-long one is refused here rather than at create. */
+const { PROMPT_MAX_CHARS } = require('./build-verify-prompt');
 
 /** Every option the command understands. Unknown ones are refused, never treated as prose. */
 const KNOWN_FLAGS = ['--fix'];
