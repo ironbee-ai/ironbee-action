@@ -369,7 +369,7 @@ test('action.yml: the default restart rebuilds before it starts', () => {
   assert.match(header('Re-verify after the fix'), /APP_BUILD_COMMAND: \$\{\{ inputs\.app_build_command \}\}/);
   const build = restart.indexOf('bash -c "$APP_BUILD_COMMAND"');
   assert.notEqual(build, -1);
-  assert.ok(build < restart.indexOf('bash -c "$APP_START_COMMAND"'));
+  assert.ok(build < restart.indexOf('bash "$APP_START_COMMAND"'));
 });
 
 // The run sends its headers, so the check has to: otherwise a protection bypass
@@ -387,10 +387,10 @@ test('action.yml: the reachability check sends the run\'s headers, never as argu
 // port, and serve the pre-fix code to the re-verification.
 test('action.yml: the application started by command leads its own process group, stopped whole', () => {
   const start = step('Start the application');
-  assert.match(start, /set -m\n\s+nohup bash -c 'bash -c "\$APP_START_COMMAND"; echo "\$\?" > \.ironbee\/app\.exit' < \/dev\/null > \.ironbee\/artifacts\/app\.log 2>&1 &\n\s+echo \$! > \.ironbee\/app\.pid\n\s+set \+m/);
+  assert.match(start, /set -m\n\s+nohup bash -c 'bash -c "\$1"; echo "\$\?" > \.ironbee\/app\.exit' bash "\$APP_START_COMMAND" < \/dev\/null > \.ironbee\/artifacts\/app\.log 2>&1 &\n\s+echo \$! > \.ironbee\/app\.pid\n\s+set \+m/);
 
   const restart = step('Re-verify after the fix');
-  assert.match(restart, /set -m\n\s+nohup bash -c 'bash -c "\$APP_START_COMMAND"; echo "\$\?" > \.ironbee\/app\.exit' < \/dev\/null >> \.ironbee\/artifacts\/app\.log 2>&1 &/);
+  assert.match(restart, /set -m\n\s+nohup bash -c 'bash -c "\$1"; echo "\$\?" > \.ironbee\/app\.exit' bash "\$APP_START_COMMAND" < \/dev\/null >> \.ironbee\/artifacts\/app\.log 2>&1 &/);
 
   const groupKill = 'kill -- "-$(cat .ironbee/app.pid)" 2>/dev/null || kill "$(cat .ironbee/app.pid)" 2>/dev/null || true';
   for (const name of ['Re-verify after the fix', 'Stop the application']) {
@@ -1369,11 +1369,12 @@ test("action.yml: every call of node, npm, npx, ironbee or claude runs with the 
 });
 
 test("action.yml: the application's commands keep the job's PATH", () => {
-  const runners = STEPS.filter((s) => /bash -c "\$APP_/.test(s.script));
+  const runs = /bash -c "\$APP_|bash "\$APP_START_COMMAND"/;
+  const runners = STEPS.filter((s) => runs.test(s.script));
   assert.deepEqual(runners.map((s) => s.name), ['Start the application', 'Re-verify after the fix', "Collect the application's own logs"]);
   for (const s of runners) {
     assert.doesNotMatch(s.script, /^\s*export PATH=/m, s.name);
-    for (const line of s.script.split('\n').filter((candidate) => /bash -c "\$APP_/.test(candidate))) {
+    for (const line of s.script.split('\n').filter((candidate) => runs.test(candidate))) {
       assert.doesNotMatch(line, /PATH=/, `${s.name}: ${line.trim()}`);
     }
   }
@@ -2177,20 +2178,19 @@ function watchedPlatformRun({ status, later, log, cliSeconds }) {
 
 test('platform run: an application that exits with an error while the CLI waits ends the wait, its log in the job log', () => {
   const run = watchedPlatformRun({ later: 1, log: 'npm run build\nError: Cannot find module \'./routes\'\n', cliSeconds: 30 });
-  assert.ok(run.seconds < 10, `took ${String(run.seconds)}s`);
+  assert.ok(run.seconds < 20, `took ${String(run.seconds)}s`);
   assert.match(run.printed, /^::error::the application exited with status 1 before port \d+ accepted a connection, so the run stopped waiting for it\. The last lines of its log \(app\.log\):%0Anpm run build%0AError: Cannot find module '\.\/routes'$/m);
   assert.match(run.printed, /^code=2$/m);
   assert.equal(run.notes, 'signalled\n');
   assert.equal(JSON.parse(run.output).error.message.startsWith('the application exited with status 1 before port'), true);
 });
 
-// Already gone when the CLI starts: it is stopped before it has a job, however
-// far it got.
-test('platform run: an application already dead when the CLI starts ends the run at once', () => {
+test('platform run: an application already dead when the CLI starts ends the run as soon', () => {
   const run = watchedPlatformRun({ status: 127, log: 'bash: npm-run: command not found\n', cliSeconds: 30 });
-  assert.ok(run.seconds < 10, `took ${String(run.seconds)}s`);
+  assert.ok(run.seconds < 20, `took ${String(run.seconds)}s`);
   assert.match(run.printed, /^::error::the application exited with status 127 before port \d+ accepted a connection, so the run stopped waiting for it\. The last lines of its log \(app\.log\):%0Abash: npm-run: command not found$/m);
-  assert.match(run.printed, /^code=(2|143)$/m);
+  assert.match(run.printed, /^code=2$/m);
+  assert.equal(run.notes, 'signalled\n');
   assert.match(run.output, /^\{"error":\{"message":"the application exited with status 127 /);
 });
 

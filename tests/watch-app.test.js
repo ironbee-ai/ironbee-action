@@ -21,6 +21,7 @@ const {
   LOG_FILE,
   TAIL_LINES,
   MESSAGE_LIMIT,
+  EXIT_GRACE_MS,
 } = require('../scripts/watch-app.js');
 
 const SCRIPT = path.join(__dirname, '..', 'scripts', 'watch-app.js');
@@ -99,17 +100,36 @@ test('command data: a line break or a percent sign cannot end or bend the comman
   assert.equal(commandData('::add-mask::x\n::error::y'), '::add-mask::x%0A::error::y');
 });
 
-test('watch: looks until something other than starting, or until the command has ended', async () => {
-  const seen = ['starting', 'starting', 'dead'];
-  const states = [...seen];
-  let waits = 0;
-  const state = await watch({ look: async () => states.shift(), stopped: () => false, wait: async () => { waits += 1; } });
-  assert.equal(state, 'dead');
-  assert.equal(waits, 2);
+/** A clock that moves `step` ms on each wait. */
+function clock(step) {
+  let at = 0;
+  return { now: () => at, wait: async () => { at += step; } };
+}
+
+test('watch: looks until up or handed off, or until the command has ended', async () => {
+  for (const last of ['up', 'handed-off']) {
+    const states = ['starting', 'starting', last];
+    const time = clock(1000);
+    assert.equal(await watch({ look: async () => states.shift(), stopped: () => false, ...time }), last);
+    assert.equal(time.now(), 2000);
+  }
 
   let ended = false;
-  const stopped = await watch({ look: async () => { ended = true; return 'starting'; }, stopped: () => ended, wait: async () => {} });
+  const stopped = await watch({ look: async () => { ended = true; return 'starting'; }, stopped: () => ended, ...clock(1000) });
   assert.equal(stopped, 'stopped');
+});
+
+test('watch: dead only once the port has stayed closed for the grace after the exit', async () => {
+  const time = clock(1000);
+  let looks = 0;
+  const state = await watch({ look: async () => { looks += 1; return looks < 3 ? 'starting' : 'dead'; }, stopped: () => false, ...time });
+  assert.equal(state, 'dead');
+  // First seen dead at 2000, and again at 2000 + the grace.
+  assert.equal(time.now(), 2000 + EXIT_GRACE_MS);
+
+  // The port opening inside the grace is the application, up.
+  const opening = ['dead', 'dead', 'up'];
+  assert.equal(await watch({ look: async () => opening.shift(), stopped: () => false, ...clock(1000) }), 'up');
 });
 
 test('arguments: the flags before --, the command after; a port that is not one is none', () => {
@@ -204,6 +224,22 @@ test('script: what the stopped command printed is kept', async () => {
   );
   assert.equal(result.code, 2);
   assert.equal(result.output, '{"id":"j","status":"cancelled"}\n');
+});
+
+// What the command started can open the port just after the command ended.
+test('script: a port that opens within the grace after an error exit is the application, up', async () => {
+  const port = await closedPort();
+  const server = net.createServer((socket) => socket.destroy());
+  const result = await run(
+    ['--port', String(port), '--output', 'out.txt', '--',
+      ...node('process.on("SIGTERM", () => { console.log("signalled"); process.exit(2); }); setTimeout(() => console.log("{\\"id\\":\\"j\\"}"), 4000)')],
+    { [EXIT_FILE]: '1\n' },
+    () => setTimeout(() => server.listen(port, '127.0.0.1'), 2000),
+  );
+  server.close();
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout, '');
+  assert.equal(result.output, '{"id":"j"}\n');
 });
 
 test('script: a hand-off is waited for, and the command ends on its own', async () => {

@@ -29,6 +29,10 @@ const MESSAGE_LIMIT = 4000;
 const LOG_READ_BYTES = 64 * 1024;
 const POLL_MS = 1000;
 const PROBE_TIMEOUT_MS = 1000;
+// What the command started can still open the port just after the command
+// itself ended (a container's published port, a bridge to it), so an exit
+// counts once the port has stayed closed this long after it.
+const EXIT_GRACE_MS = 5000;
 
 // Colour and cursor sequences, which an annotation shows as text.
 const ANSI_SEQUENCE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -147,16 +151,23 @@ function sleep(ms) {
 }
 
 /**
- * Looks every `intervalMs` until a look says something other than `starting`,
- * or until `stopped()` says the command has ended; resolves what it saw last.
+ * Looks every `intervalMs` until a look says `up` or `handed-off`, or says
+ * `dead` and still does `graceMs` later, or until `stopped()` says the command
+ * has ended; resolves what it saw last.
  */
-async function watch({ look, stopped, intervalMs = POLL_MS, wait = sleep }) {
+async function watch({ look, stopped, intervalMs = POLL_MS, graceMs = EXIT_GRACE_MS, wait = sleep, now = Date.now }) {
+  let deadSince = null;
   for (;;) {
     if (stopped()) {
       return 'stopped';
     }
     const state = await look();
-    if (state !== 'starting') {
+    if (state === 'dead') {
+      deadSince = deadSince === null ? now() : deadSince;
+      if (now() - deadSince >= graceMs) {
+        return state;
+      }
+    } else if (state !== 'starting') {
       return state;
     }
     await wait(intervalMs);
@@ -259,6 +270,7 @@ module.exports = {
   LOG_FILE,
   TAIL_LINES,
   MESSAGE_LIMIT,
+  EXIT_GRACE_MS,
 };
 
 if (require.main === module) {

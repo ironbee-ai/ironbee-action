@@ -253,9 +253,10 @@ inputs:
     description: >-
       How long to wait for the local application to accept connections. Empty
       uses the CLI default (60s). When the process app_start_command started
-      exits with an error status before then, the run stops waiting and fails
-      with the end of its log; one that exits with 0, having handed the
-      application off, is waited for as before.
+      exits with an error status before then and the port stays closed a few
+      seconds after, the run stops waiting and fails with the end of its log;
+      one that exits with 0, having handed the application off, is waited for
+      as before.
     required: false
     default: ''
   app_headers:
@@ -1152,7 +1153,7 @@ runs:
         # an application that died while starting from one that was handed off.
         rm -f .ironbee/app.exit
         set -m
-        nohup bash -c 'bash -c "$APP_START_COMMAND"; echo "$?" > .ironbee/app.exit' < /dev/null > .ironbee/artifacts/app.log 2>&1 &
+        nohup bash -c 'bash -c "$1"; echo "$?" > .ironbee/app.exit' bash "$APP_START_COMMAND" < /dev/null > .ironbee/artifacts/app.log 2>&1 &
         echo $! > .ironbee/app.pid
         set +m
         echo "Started the application (pid $(cat .ironbee/app.pid)); waiting for it happens in the CLI"
@@ -1522,7 +1523,7 @@ runs:
           # while the CLI waits for it, as the first start was.
           rm -f .ironbee/app.exit
           set -m
-          nohup bash -c 'bash -c "$APP_START_COMMAND"; echo "$?" > .ironbee/app.exit' < /dev/null >> .ironbee/artifacts/app.log 2>&1 &
+          nohup bash -c 'bash -c "$1"; echo "$?" > .ironbee/app.exit' bash "$APP_START_COMMAND" < /dev/null >> .ironbee/artifacts/app.log 2>&1 &
           echo $! > .ironbee/app.pid
           set +m
           WATCH_PORT="$APP_PORT"
