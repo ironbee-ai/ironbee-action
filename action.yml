@@ -248,7 +248,13 @@ inputs:
     required: false
     default: ''
   app_wait_seconds:
-    description: 'How long to wait for the local application to accept connections. Empty uses the CLI default (60s).'
+    description: >-
+      How long to wait for the local application to accept connections. Empty
+      uses the CLI default (60s). When the process app_start_command started
+      exits with an error status before then and the port stays closed a few
+      seconds after, the run stops waiting and fails with the end of its log;
+      one that exits with 0, having handed the application off, is waited for
+      as before.
     required: false
     default: ''
   app_headers:
@@ -1141,8 +1147,11 @@ runs:
         # Job control on for this one command, so it leads a process group of its
         # own and the restart and the stop end it whole, children included. Stdin
         # is /dev/null, as a background command's is without job control.
+        # Its exit status goes to .ironbee/app.exit, which tells the verification
+        # an application that died while starting from one that was handed off.
+        rm -f .ironbee/app.exit
         set -m
-        nohup bash -c "$APP_START_COMMAND" < /dev/null > .ironbee/artifacts/app.log 2>&1 &
+        nohup bash -c 'bash -c "$1"; echo "$?" > .ironbee/app.exit' bash "$APP_START_COMMAND" < /dev/null > .ironbee/artifacts/app.log 2>&1 &
         echo $! > .ironbee/app.pid
         set +m
         echo "Started the application (pid $(cat .ironbee/app.pid)); waiting for it happens in the CLI"
@@ -1163,6 +1172,8 @@ runs:
         CLAIM_PROOF_PATH: ${{ steps.claim-proof.outputs.proof_path }}
         # The CLI's target word, `web` or `api`, checked by the plan.
         VERIFICATION_TYPE: ${{ steps.plan.outputs.verification_type }}
+        # A tunnel target's port: the application the step before started.
+        APP_PORT: ${{ steps.plan.outputs.target_port }}
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         mkdir -p .ironbee/artifacts
@@ -1209,8 +1220,15 @@ runs:
           ARGS+=("--prompt-file" ".ironbee/prompt.txt")
         fi
 
+        # The application this action started is watched while the CLI waits
+        # for its port, and one that exits with an error first ends the wait.
         set +e
-        ironbee verify run "$VERIFICATION_TYPE" "${ARGS[@]}" > .ironbee/raw-output.txt
+        if [ -n "$APP_PORT" ]; then
+          node "${{ github.action_path }}/scripts/watch-app.js" --port "$APP_PORT" --output .ironbee/raw-output.txt \
+            -- ironbee verify run "$VERIFICATION_TYPE" "${ARGS[@]}"
+        else
+          ironbee verify run "$VERIFICATION_TYPE" "${ARGS[@]}" > .ironbee/raw-output.txt
+        fi
         EXIT_CODE=$?
         set -e
 
@@ -1450,6 +1468,7 @@ runs:
         IRONBEE_COLLECTOR_URL: ${{ steps.plan.outputs.collector_url }}
         USER_PROMPT: ${{ steps.command.outputs.prompt || inputs.verification_prompt }}
         VERIFICATION_TYPE: ${{ steps.plan.outputs.verification_type }}
+        APP_PORT: ${{ steps.plan.outputs.target_port }}
       run: |
         if [ -n "$API_URL_OVERRIDE" ]; then
           export IRONBEE_API_URL="$API_URL_OVERRIDE"
@@ -1464,6 +1483,7 @@ runs:
         # the old bytes reports a confident verdict about code that no longer
         # exists, in either direction: a good fix reads as still broken, and a
         # transient first failure reads as fixed.
+        WATCH_PORT=''
         if [ -n "$APP_RESTART_COMMAND" ]; then
           echo "Restarting the application with app_restart_command"
           bash -c "$APP_RESTART_COMMAND" >> .ironbee/artifacts/app.log 2>&1 || {
@@ -1497,11 +1517,14 @@ runs:
               exit 1
             }
           fi
-          # In a process group of its own, as the first start was.
+          # In a process group of its own, its exit status written, and watched
+          # while the CLI waits for it, as the first start was.
+          rm -f .ironbee/app.exit
           set -m
-          nohup bash -c "$APP_START_COMMAND" < /dev/null >> .ironbee/artifacts/app.log 2>&1 &
+          nohup bash -c 'bash -c "$1"; echo "$?" > .ironbee/app.exit' bash "$APP_START_COMMAND" < /dev/null >> .ironbee/artifacts/app.log 2>&1 &
           echo $! > .ironbee/app.pid
           set +m
+          WATCH_PORT="$APP_PORT"
         fi
 
         ARGS=()
@@ -1532,7 +1555,12 @@ runs:
         fi
 
         set +e
-        PATH="$ACTION_PATH" ironbee verify run "$VERIFICATION_TYPE" "${ARGS[@]}" > .ironbee/raw-output.txt
+        if [ -n "$WATCH_PORT" ]; then
+          PATH="$ACTION_PATH" node "${{ github.action_path }}/scripts/watch-app.js" --port "$WATCH_PORT" --output .ironbee/raw-output.txt \
+            -- ironbee verify run "$VERIFICATION_TYPE" "${ARGS[@]}"
+        else
+          PATH="$ACTION_PATH" ironbee verify run "$VERIFICATION_TYPE" "${ARGS[@]}" > .ironbee/raw-output.txt
+        fi
         EXIT_CODE=$?
         set -e
 

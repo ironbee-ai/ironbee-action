@@ -369,7 +369,7 @@ test('action.yml: the default restart rebuilds before it starts', () => {
   assert.match(header('Re-verify after the fix'), /APP_BUILD_COMMAND: \$\{\{ inputs\.app_build_command \}\}/);
   const build = restart.indexOf('bash -c "$APP_BUILD_COMMAND"');
   assert.notEqual(build, -1);
-  assert.ok(build < restart.indexOf('bash -c "$APP_START_COMMAND"'));
+  assert.ok(build < restart.indexOf('bash "$APP_START_COMMAND"'));
 });
 
 // The run sends its headers, so the check has to: otherwise a protection bypass
@@ -387,10 +387,10 @@ test('action.yml: the reachability check sends the run\'s headers, never as argu
 // port, and serve the pre-fix code to the re-verification.
 test('action.yml: the application started by command leads its own process group, stopped whole', () => {
   const start = step('Start the application');
-  assert.match(start, /set -m\n\s+nohup bash -c "\$APP_START_COMMAND" < \/dev\/null > \.ironbee\/artifacts\/app\.log 2>&1 &\n\s+echo \$! > \.ironbee\/app\.pid\n\s+set \+m/);
+  assert.match(start, /set -m\n\s+nohup bash -c 'bash -c "\$1"; echo "\$\?" > \.ironbee\/app\.exit' bash "\$APP_START_COMMAND" < \/dev\/null > \.ironbee\/artifacts\/app\.log 2>&1 &\n\s+echo \$! > \.ironbee\/app\.pid\n\s+set \+m/);
 
   const restart = step('Re-verify after the fix');
-  assert.match(restart, /set -m\n\s+nohup bash -c "\$APP_START_COMMAND" < \/dev\/null >> \.ironbee\/artifacts\/app\.log 2>&1 &/);
+  assert.match(restart, /set -m\n\s+nohup bash -c 'bash -c "\$1"; echo "\$\?" > \.ironbee\/app\.exit' bash "\$APP_START_COMMAND" < \/dev\/null >> \.ironbee\/artifacts\/app\.log 2>&1 &/);
 
   const groupKill = 'kill -- "-$(cat .ironbee/app.pid)" 2>/dev/null || kill "$(cat .ironbee/app.pid)" 2>/dev/null || true';
   for (const name of ['Re-verify after the fix', 'Stop the application']) {
@@ -1369,11 +1369,12 @@ test("action.yml: every call of node, npm, npx, ironbee or claude runs with the 
 });
 
 test("action.yml: the application's commands keep the job's PATH", () => {
-  const runners = STEPS.filter((s) => /bash -c "\$APP_/.test(s.script));
+  const runs = /bash -c "\$APP_|bash "\$APP_START_COMMAND"/;
+  const runners = STEPS.filter((s) => runs.test(s.script));
   assert.deepEqual(runners.map((s) => s.name), ['Start the application', 'Re-verify after the fix', "Collect the application's own logs"]);
   for (const s of runners) {
     assert.doesNotMatch(s.script, /^\s*export PATH=/m, s.name);
-    for (const line of s.script.split('\n').filter((candidate) => /bash -c "\$APP_/.test(candidate))) {
+    for (const line of s.script.split('\n').filter((candidate) => runs.test(candidate))) {
       assert.doesNotMatch(line, /PATH=/, `${s.name}: ${line.trim()}`);
     }
   }
@@ -1574,7 +1575,7 @@ test("install: with real npm the IronBee CLI lands in the action's own prefix, w
   fs.symlinkSync(fs.realpathSync(execFileSync('bash', ['-c', 'command -v npm'], { encoding: 'utf8' }).trim()), path.join(jobBin, 'npm'));
   const tools = path.join(root, 'tools');
   fs.mkdirSync(tools);
-  for (const name of ['bash', 'sh', 'mkdir', 'nohup', 'cat', 'which', 'git']) {
+  for (const name of ['bash', 'sh', 'mkdir', 'nohup', 'cat', 'rm', 'which', 'git']) {
     const found = spawnSync('bash', ['-c', `command -v ${name}`], { encoding: 'utf8' }).stdout.trim();
     if (found.startsWith('/')) {
       fs.symlinkSync(found, path.join(tools, name));
@@ -2080,4 +2081,162 @@ test('action.yml: no script splices a job link, and the two steps that take one 
   assert.match(report, /\n\s+JOB_URL: \$\{\{ steps\.job-reverified\.outputs\.job_url \|\| steps\.job\.outputs\.job_url \}\}\n/);
   assert.match(report, /\n\s+EARLIER_JOB_URL: \$\{\{ steps\.job-reverified\.outputs\.job_url && steps\.job\.outputs\.job_url \|\| '' \}\}\n/);
   assert.match(step('Build the verification report'), /--job-url "\$JOB_URL" \\\n\s+--earlier-job-url "\$EARLIER_JOB_URL"/);
+});
+
+// ─── An application that dies while starting ─────────────────────────────────
+
+const WATCH = require('../scripts/watch-app.js');
+
+/** A loopback port nothing listens on. */
+function closedPort() {
+  return Number(execFileSync(process.execPath, ['-e',
+    "const s = require('net').createServer().listen(0, '127.0.0.1', () => { console.log(s.address().port); s.close(); });",
+  ], { encoding: 'utf8' }).trim());
+}
+
+/**
+ * A stub `ironbee` that waits for the application: SIGTERM ends it with 2, and
+ * left alone it prints a job after `seconds` and exits 0. It notes a SIGTERM.
+ * With STUB_APP_STATUS set, the application's start command ends with that
+ * status once the stub is waiting, as one that dies while the CLI waits does.
+ */
+function waitingCli(seconds) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'ironbee-waiting-'));
+  fs.writeFileSync(path.join(bin, 'ironbee'), [
+    '#!/usr/bin/env bash',
+    `trap 'kill "$SLEEPER" 2>/dev/null; echo signalled >> ${quote(path.join(bin, 'notes'))}; exit 2' TERM`,
+    `if [ -n "\${STUB_APP_STATUS:-}" ]; then echo "$STUB_APP_STATUS" > ${WATCH.EXIT_FILE}; fi`,
+    `sleep ${String(seconds)} > /dev/null 2>&1 &`,
+    'SLEEPER=$!',
+    'wait "$SLEEPER"',
+    'printf \'{"id":"j1"}\\n\'',
+    '',
+  ].join('\n'), { mode: 0o755 });
+  return { bin, notes: () => (fs.existsSync(path.join(bin, 'notes')) ? fs.readFileSync(path.join(bin, 'notes'), 'utf8') : '') };
+}
+
+test('action.yml: the start command\'s exit status lands where watch-app.js reads it', () => {
+  assert.equal(WATCH.EXIT_FILE, '.ironbee/app.exit');
+  assert.equal(WATCH.LOG_FILE, '.ironbee/artifacts/app.log');
+  for (const [command, status] of [['echo build failed; exit 3', '3'], ['echo handed off', '0']]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'start-exit-'));
+    fs.mkdirSync(path.join(dir, '.ironbee'));
+    fs.writeFileSync(path.join(dir, '.ironbee', 'app.exit'), '9\n');
+    runPiece('Start the application', 'mkdir -p .ironbee/artifacts', null, {}, dir, { APP_START_COMMAND: command });
+    const file = path.join(dir, WATCH.EXIT_FILE);
+    waitFor(() => fs.existsSync(file) && fs.readFileSync(file, 'utf8').trim() !== '9' && fs.readFileSync(file, 'utf8').trim() !== '');
+    assert.equal(fs.readFileSync(file, 'utf8').trim(), status, command);
+    assert.match(fs.readFileSync(path.join(dir, WATCH.LOG_FILE), 'utf8'), /build failed|handed off/);
+  }
+});
+
+test('action.yml: the CLI runs under watch-app.js only for the application this action started', () => {
+  for (const name of ['Run platform verification', 'Re-verify after the fix']) {
+    assert.match(header(name), /\n\s+APP_PORT: \$\{\{ steps\.plan\.outputs\.target_port \}\}\n/, name);
+  }
+  assert.match(step('Run platform verification'),
+    /if \[ -n "\$APP_PORT" \]; then\n\s+node "\$\{\{ github\.action_path \}\}\/scripts\/watch-app\.js" --port "\$APP_PORT" --output \.ironbee\/raw-output\.txt \\\n\s+-- ironbee verify run "\$VERIFICATION_TYPE" "\$\{ARGS\[@\]\}"\n\s+else\n\s+ironbee verify run "\$VERIFICATION_TYPE" "\$\{ARGS\[@\]\}" > \.ironbee\/raw-output\.txt\n\s+fi\n\s+EXIT_CODE=\$\?/);
+  // The restart is watched only where the action started the application itself.
+  const reverify = step('Re-verify after the fix');
+  assert.match(reverify, /WATCH_PORT=''\n\s+if \[ -n "\$APP_RESTART_COMMAND" \]; then/);
+  assert.match(reverify, /echo \$! > \.ironbee\/app\.pid\n\s+set \+m\n\s+WATCH_PORT="\$APP_PORT"\n\s+fi/);
+  assert.equal(reverify.match(/WATCH_PORT=/g).length, 2);
+  assert.match(reverify,
+    /if \[ -n "\$WATCH_PORT" \]; then\n\s+PATH="\$ACTION_PATH" node "\$\{\{ github\.action_path \}\}\/scripts\/watch-app\.js" --port "\$WATCH_PORT" --output \.ironbee\/raw-output\.txt \\\n\s+-- ironbee verify run "\$VERIFICATION_TYPE" "\$\{ARGS\[@\]\}"\n\s+else\n\s+PATH="\$ACTION_PATH" ironbee verify run "\$VERIFICATION_TYPE" "\$\{ARGS\[@\]\}" > \.ironbee\/raw-output\.txt\n\s+fi\n\s+EXIT_CODE=\$\?/);
+});
+
+/**
+ * The platform step from its arguments to the exit code. The start command ends
+ * with `status` before the CLI starts, or `later` once it waits.
+ */
+function watchedPlatformRun({ status, later, log, cliSeconds }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'watched-'));
+  fs.mkdirSync(path.join(dir, '.ironbee', 'artifacts'), { recursive: true });
+  if (status !== undefined) {
+    fs.writeFileSync(path.join(dir, WATCH.EXIT_FILE), `${String(status)}\n`);
+  }
+  fs.writeFileSync(path.join(dir, WATCH.LOG_FILE), log);
+  const cli = waitingCli(cliSeconds);
+  const started = Date.now();
+  const printed = runPiece('Run platform verification', 'ARGS=()', 'EXIT_CODE=$?', { 'github.action_path': ROOT }, dir, {
+    PATH: `${cli.bin}${path.delimiter}${process.env.PATH}`,
+    CLI_ARGS: '--port\n3000\n--json',
+    USER_PROMPT: '',
+    INPUT_APP_SECRET_HEADERS: '',
+    CLAIM: 'false',
+    VERIFICATION_TYPE: 'web',
+    APP_PORT: String(closedPort()),
+    STUB_APP_STATUS: later === undefined ? '' : String(later),
+  }, 'echo "code=$?"');
+  return {
+    printed,
+    seconds: (Date.now() - started) / 1000,
+    output: fs.readFileSync(path.join(dir, '.ironbee', 'raw-output.txt'), 'utf8'),
+    notes: cli.notes(),
+  };
+}
+
+test('platform run: an application that exits with an error while the CLI waits ends the wait, its log in the job log', () => {
+  const run = watchedPlatformRun({ later: 1, log: 'npm run build\nError: Cannot find module \'./routes\'\n', cliSeconds: 30 });
+  assert.ok(run.seconds < 20, `took ${String(run.seconds)}s`);
+  assert.match(run.printed, /^::error::the application exited with status 1 before port \d+ accepted a connection, so the run stopped waiting for it\. The last lines of its log \(app\.log\):%0Anpm run build%0AError: Cannot find module '\.\/routes'$/m);
+  assert.match(run.printed, /^code=2$/m);
+  assert.equal(run.notes, 'signalled\n');
+  assert.equal(JSON.parse(run.output).error.message.startsWith('the application exited with status 1 before port'), true);
+});
+
+test('platform run: an application already dead when the CLI starts ends the run as soon', () => {
+  const run = watchedPlatformRun({ status: 127, log: 'bash: npm-run: command not found\n', cliSeconds: 30 });
+  assert.ok(run.seconds < 20, `took ${String(run.seconds)}s`);
+  assert.match(run.printed, /^::error::the application exited with status 127 before port \d+ accepted a connection, so the run stopped waiting for it\. The last lines of its log \(app\.log\):%0Abash: npm-run: command not found$/m);
+  assert.match(run.printed, /^code=2$/m);
+  assert.equal(run.notes, 'signalled\n');
+  assert.match(run.output, /^\{"error":\{"message":"the application exited with status 127 /);
+});
+
+test('platform run: a start command that handed the application off leaves the wait to the CLI', () => {
+  const run = watchedPlatformRun({ later: 0, log: 'Container shop-web-1  Started\n', cliSeconds: 2 });
+  assert.doesNotMatch(run.printed, /::error::/);
+  assert.match(run.printed, /^code=0$/m);
+  assert.equal(run.notes, '');
+  assert.equal(run.output, '{"id":"j1"}\n');
+});
+
+/** The re-verification from its restart to the exit code, the CLI waiting `cliSeconds`. */
+function watchedReverify(env, cliSeconds) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rewatched-'));
+  fs.mkdirSync(path.join(dir, '.ironbee', 'artifacts'), { recursive: true });
+  // What the first start left: an application that has since exited with an error.
+  fs.writeFileSync(path.join(dir, WATCH.EXIT_FILE), '1\n');
+  const cli = waitingCli(cliSeconds);
+  const printed = runPiece('Re-verify after the fix', 'if [ -n "$API_URL_OVERRIDE" ]', 'EXIT_CODE=$?', { 'github.action_path': ROOT }, dir, {
+    ACTION_BIN: cli.bin,
+    API_URL_OVERRIDE: '',
+    CLI_ARGS: '--port\n3000\n--json',
+    INPUT_APP_SECRET_HEADERS: '',
+    USER_PROMPT: '',
+    APP_BUILD_COMMAND: '',
+    APP_PORT: String(closedPort()),
+    VERIFICATION_TYPE: 'web',
+    ...env,
+  }, 'echo "code=$?"');
+  return { printed, output: fs.readFileSync(path.join(dir, '.ironbee', 'raw-output.txt'), 'utf8'), notes: cli.notes() };
+}
+
+test('re-verification: the action\'s own restart is watched as the first start was', () => {
+  const run = watchedReverify({ APP_RESTART_COMMAND: '', APP_START_COMMAND: 'sleep 1; echo crashed at boot; exit 4' }, 30);
+  assert.match(run.printed, /^::error::the application exited with status 4 before port \d+ accepted a connection, so the run stopped waiting for it\. The last lines of its log \(app\.log\):%0Acrashed at boot$/m);
+  assert.match(run.printed, /^code=2$/m);
+  assert.equal(run.notes, 'signalled\n');
+  assert.match(run.output, /^\{"error":\{"message":"the application exited with status 4 /);
+});
+
+// A restart command runs to completion and starts nothing this action watches:
+// the status left from the first start says nothing about what it restarted.
+test('re-verification: an app_restart_command is not watched', () => {
+  const run = watchedReverify({ APP_RESTART_COMMAND: 'echo restarted', APP_START_COMMAND: 'exit 1' }, 2);
+  assert.doesNotMatch(run.printed, /::error::/);
+  assert.match(run.printed, /^code=0$/m);
+  assert.equal(run.notes, '');
+  assert.equal(run.output, '{"id":"j1"}\n');
 });

@@ -69,6 +69,8 @@ scripts/
   build-fix-prompt.js     # fix-only prompt built from a failing verdict
   fix-paths.js            # the paths a fix touched: a tree snapshot before it, the diff
                           #   after it, and the staging of those paths alone
+  watch-app.js            # runs the CLI while it waits for the application this action
+                          #   started, and ends the wait when that exits with an error first
   find-node.sh            # the Node.js the action runs on: the job's own when 22.16.0
                           #   or newer, the tool cache's, or nodejs.org's 22, checked, and
                           #   the prefix its tools install into. Shell, because the job
@@ -184,6 +186,7 @@ copied into `fallback`.
 - A commit is looked up with `git rev-list -n 1 --missing=print`, never `cat-file -e`: in a history without file contents that asks origin for a commit it lacks, and a server that serves any commit by id hands back one a force-push left behind
 - **NEVER update the `v1` tag** — it is published on GitHub Marketplace and used by external users. Use `v0` tag for development and testing
 - The action performs the commit and the push; the agent only edits files
+- `app_start_command` runs under a shell that writes its exit status to `.ironbee/app.exit`. While the CLI waits for a tunnel target's port, `watch-app.js` runs it and reads that file: a non-zero status with the port found closed by every look for five seconds from the first that saw it is an application that died while starting (what it started can open the port just after it ends: a container's published port, a bridge), so the CLI gets one SIGTERM (a job it already created is cancelled, not orphaned), the end of `app.log` is printed as an error, and an empty CLI output becomes a failure envelope with the reason, which `read-job.js` and the report read. A status of 0 is a hand-off (`docker compose up -d`, a process manager) and the wait goes on as before. Watching ends at the port's first connection. The restart before a re-verification is watched the same way when it is the action's own; an `app_restart_command` is run to completion and not watched
 - The last step in `action.yml` is the gate that exits with the verification's result. Nothing may be added after it. It passes on a `pass` verdict, and on `not_applicable` only in a run that applied no fix (`FIX_APPLIED`, from the platform fix step's or the local engine's `fixed`, counted only when the plan's `can_fix` is `true`, as the outcome steps count it): after a fix it fails, since the fix went unverified. On the platform engine the CLI exits 1 for `not_applicable` on purpose, so exit 1 with that verdict passes under the same rule, with a notice that nothing was verified; any other non-zero exit fails, as does exit 1 with any other verdict. The commit and the fix PR steps keep a fix only when the verification after it passed (`job-reverified` `pass` on the platform, the local `verdict` step's `pass` on the runner), except on a deployed URL, where none can run and the fix lands as before. The report says "Nothing was verified" under a `not_applicable` badge, with the verdict's reason
 
 ## Related Projects
