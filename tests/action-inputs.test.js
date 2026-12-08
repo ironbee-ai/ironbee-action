@@ -1822,6 +1822,9 @@ test('local run: the context is its own section, beside a configured prompt or a
   const alone = localPrompt('web', { USER_CONTEXT: CONTEXT });
   assert.match(alone, new RegExp(`\\n## Environment under test\\n${CONTEXT}\\n`));
   assert.doesNotMatch(alone, /Additional Instructions/);
+
+  // Trimmed, as the platform's text is.
+  assert.equal(localPrompt('web', { USER_CONTEXT: `\n  ${CONTEXT} \n\n` }), alone);
 });
 
 test('local run: an empty context adds nothing to the prompt', () => {
