@@ -19,15 +19,9 @@
 'use strict';
 
 const fs = require('fs');
-const { buildVerifyPrompt } = require('./build-verify-prompt');
-
-/**
- * The API's cap on a job prompt. Mirrored rather than imported — this
- * repository has no dependencies — and deliberately conservative: overshooting
- * it is a 400 at create time, which loses the re-verification entirely rather
- * than degrading it.
- */
-const PROMPT_MAX_CHARS = 4000;
+// The cap, the first verification's: overshooting it here is a 400 at create
+// time too, which loses the re-verification entirely rather than degrading it.
+const { buildVerifyPrompt, PROMPT_MAX_CHARS } = require('./build-verify-prompt');
 
 /** Below this, a fix note is too clipped to tell the agent anything useful. */
 const MIN_SUMMARY_CHARS = 200;

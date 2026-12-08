@@ -543,8 +543,10 @@ needs to know, such as how to sign in:
 A comment `/ironbee-verify check the coupon flow` then verifies the coupon flow,
 and the agent still knows how to sign in. On the platform the two are sent as one
 text, the context under its own heading after the prompt, and the platform takes
-up to 4,000 characters of it. On this runner the context is a section of its own
-in the agent's prompt. Empty, the default, sends exactly what a run sent before.
+up to 4,000 characters of it: a prompt and a context that together pass that stop
+the run before the platform is asked, with an error that says so. On this runner
+the context is a section of its own in the agent's prompt. Empty, the default,
+sends exactly what a run sent before.
 
 ### With OAuth Token
 

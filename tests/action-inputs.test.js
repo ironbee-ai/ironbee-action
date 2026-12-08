@@ -1874,6 +1874,27 @@ test('platform run: an empty context sends the prompt as before, and nothing wit
   }
 });
 
+// The platform would refuse the text at create; the step stops before the CLI,
+// naming the context, and hands it no file.
+test('platform run: a prompt and context over the platform\'s cap stop the step before the CLI', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'platform-prompt-'));
+  fs.mkdirSync(path.join(dir, '.ironbee'));
+  assert.throws(
+    () => runPiece(
+      'Run platform verification',
+      '# Through a file, never a shell word',
+      '# The application this action started is watched',
+      { 'github.action_path': ROOT },
+      dir,
+      { USER_PROMPT: 'p'.repeat(3500), USER_CONTEXT: CONTEXT.repeat(10) },
+      'echo reached the CLI',
+    ),
+    (error) => /::error::the prompt and verification_context together come to \d+ characters/.test(error.stdout)
+      && !error.stdout.includes('reached the CLI'),
+  );
+  assert.equal(fs.existsSync(path.join(dir, '.ironbee', 'prompt.txt')), false);
+});
+
 /** The re-verification's prompt file, after a fix round that wrote `summary`. */
 function reverifyPrompt(env, summary) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reverify-prompt-'));

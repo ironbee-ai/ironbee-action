@@ -1235,7 +1235,7 @@ runs:
 
         # Through a file, never a shell word: the prompt and the context are
         # caller text and a command line is the one place they could become a
-        # command.
+        # command. Together over the platform's cap, they stop the step here.
         node "${{ github.action_path }}/../scripts/build-verify-prompt.js" .ironbee/prompt.txt
         if [ -s .ironbee/prompt.txt ]; then
           ARGS+=("--prompt-file" ".ironbee/prompt.txt")

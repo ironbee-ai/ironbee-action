@@ -9,6 +9,14 @@
 
 const fs = require('fs');
 
+/**
+ * The API's cap on a job prompt. Mirrored rather than imported — this
+ * repository has no dependencies — and deliberately conservative: overshooting
+ * it is a 400 at create time, which loses the verification rather than
+ * degrading it.
+ */
+const PROMPT_MAX_CHARS = 4000;
+
 /** Sets the context apart from what to check. */
 const CONTEXT_HEADER = 'About the environment under test:';
 
@@ -26,22 +34,44 @@ function buildVerifyPrompt({ userPrompt, userContext }) {
   return `${head}${head.length > 0 ? '\n\n' : ''}${CONTEXT_HEADER}\n${context}`;
 }
 
+/**
+ * Why the text cannot be sent, or null. Only a text with a context is judged:
+ * the prompt alone goes to the platform as it always did. Counted as the
+ * platform counts, its line ends as LF.
+ */
+function overCap(text, userContext) {
+  if (String(userContext == null ? '' : userContext).trim().length === 0) {
+    return null;
+  }
+  const length = text.replace(/\r\n/g, '\n').length;
+  if (length <= PROMPT_MAX_CHARS) {
+    return null;
+  }
+  return `the prompt and verification_context together come to ${String(length)} characters, `
+    + `and the platform takes at most ${String(PROMPT_MAX_CHARS)}: shorten either`;
+}
+
 function main() {
   const [, , outPath] = process.argv;
   const text = buildVerifyPrompt({
     userPrompt: process.env.USER_PROMPT,
     userContext: process.env.USER_CONTEXT,
   });
-  // Nothing to send leaves no file, a stale one included, so the step's size
-  // check passes no prompt.
-  if (text.length === 0) {
-    fs.rmSync(outPath, { force: true });
+  // Nothing to send, or what the platform would refuse, leaves no file, a
+  // stale one included.
+  fs.rmSync(outPath, { force: true });
+  const refusal = overCap(text, process.env.USER_CONTEXT);
+  if (refusal !== null) {
+    console.log(`::error::${refusal}`);
+    process.exitCode = 1;
     return;
   }
-  fs.writeFileSync(outPath, `${text}\n`);
+  if (text.length > 0) {
+    fs.writeFileSync(outPath, `${text}\n`);
+  }
 }
 
-module.exports = { buildVerifyPrompt, CONTEXT_HEADER };
+module.exports = { buildVerifyPrompt, overCap, CONTEXT_HEADER, PROMPT_MAX_CHARS };
 
 if (require.main === module) {
   main();
