@@ -167,6 +167,14 @@ inputs:
     description: 'Additional instructions for the verification agent. Reaches whichever engine runs.'
     required: false
     default: ''
+  verification_context:
+    description: >-
+      Notes about the environment under test that every run needs — how to sign
+      in, what is switched off. Sent with every verification and re-verification,
+      beside the prompt, whether that is verification_prompt, a comment's focus
+      or none. Reaches whichever engine runs.
+    required: false
+    default: ''
   verification_auto:
     description: >-
       One of: true, false. Off means only a run somebody asked for by name — a
@@ -664,11 +672,11 @@ runs:
         # prompt alone.
         if [ "$VERIFICATION_TYPE" = "api" ] && { [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ]; }; then
           if [ "$SECRET_SENT" = "true" ]; then
-            echo "::warning::$APP_URL answers $STATUS with the headers given. Check that the credentials in them are valid for this API, or say in verification_prompt how to obtain them."
+            echo "::warning::$APP_URL answers $STATUS with the headers given. Check that the credentials in them are valid for this API, or say in verification_context how to obtain them."
           elif [ "${{ steps.plan.outputs.mode }}" = "platform" ]; then
-            echo "::warning::$APP_URL answers $STATUS. If the API needs credentials, give the platform them in app_secret_headers, or say in verification_prompt how to obtain them."
+            echo "::warning::$APP_URL answers $STATUS. If the API needs credentials, give the platform them in app_secret_headers, or say in verification_context how to obtain them."
           else
-            echo "::warning::$APP_URL answers $STATUS. If the API needs credentials, say in verification_prompt how the agent obtains them."
+            echo "::warning::$APP_URL answers $STATUS. If the API needs credentials, say in verification_context how the agent obtains them."
           fi
         elif [ "$STATUS" = "401" ] || [ "$STATUS" = "403" ]; then
           echo "::error::$APP_URL answers $STATUS — it is behind deployment protection."
@@ -926,6 +934,7 @@ runs:
       working-directory: ${{ inputs.working_directory }}
       env:
         USER_PROMPT: ${{ steps.command.outputs.prompt || inputs.verification_prompt }}
+        USER_CONTEXT: ${{ inputs.verification_context }}
         DIFF_BASE: ${{ steps.plan.outputs.diff_base }}
         CAN_FIX: ${{ steps.plan.outputs.can_fix }}
         APP_PORT: ${{ steps.plan.outputs.target_port }}
@@ -1007,6 +1016,16 @@ runs:
           if [ -n "$APP_PORT" ]; then
             echo "- Port the application listens on: ${APP_PORT}" >> "$PROMPT"
           fi
+        fi
+
+        # The environment under test, whatever the prompt is: a comment's focus
+        # replaces verification_prompt and never this.
+        if [[ "$USER_CONTEXT" =~ [^[:space:]] ]]; then
+          {
+            echo ""
+            echo "## Environment under test"
+            printf "%s\n" "$USER_CONTEXT"
+          } >> "$PROMPT"
         fi
 
         # Evidence instructions
@@ -1168,6 +1187,7 @@ runs:
         IRONBEE_API_KEY: ${{ inputs.ironbee_api_key }}
         API_URL_OVERRIDE: ${{ inputs.ironbee_api_url }}
         USER_PROMPT: ${{ steps.command.outputs.prompt || inputs.verification_prompt }}
+        USER_CONTEXT: ${{ inputs.verification_context }}
         CLI_ARGS: ${{ steps.plan.outputs.cli_args }}
         INPUT_APP_SECRET_HEADERS: ${{ inputs.app_secret_headers }}
         CLAIM: ${{ steps.plan.outputs.claim }}
@@ -1213,10 +1233,11 @@ runs:
           export IRONBEE_CLAIM_PROOF
         fi
 
-        # Through a file, never a shell word: the prompt is caller text and a
-        # command line is the one place it could become a command.
-        if [ -n "$USER_PROMPT" ]; then
-          printf '%s\n' "$USER_PROMPT" > .ironbee/prompt.txt
+        # Through a file, never a shell word: the prompt and the context are
+        # caller text and a command line is the one place they could become a
+        # command.
+        node "${{ github.action_path }}/../scripts/build-verify-prompt.js" .ironbee/prompt.txt
+        if [ -s .ironbee/prompt.txt ]; then
           ARGS+=("--prompt-file" ".ironbee/prompt.txt")
         fi
 
@@ -1470,6 +1491,7 @@ runs:
         # run (IRONBEE_API_KEY is already in this step's environment).
         IRONBEE_COLLECTOR_URL: ${{ steps.plan.outputs.collector_url }}
         USER_PROMPT: ${{ steps.command.outputs.prompt || inputs.verification_prompt }}
+        USER_CONTEXT: ${{ inputs.verification_context }}
         VERIFICATION_TYPE: ${{ steps.plan.outputs.verification_type }}
       run: |
         if [ -n "$API_URL_OVERRIDE" ]; then
@@ -1550,11 +1572,11 @@ runs:
           fi
         done < <(PATH="$ACTION_PATH" node "${{ github.action_path }}/../scripts/resolve-plan.js" --secret-header-args)
 
-        # The caller's own prompt, which the first verification also carried,
-        # plus what the fix round says it repaired. Without the second half the
-        # run reads a repository that predates the fixes and reports them as
-        # unfixed; without the first it answers a narrower question than the
-        # verification it is repeating.
+        # The caller's own prompt and context, which the first verification
+        # also carried, plus what the fix round says it repaired. Without the
+        # second half the run reads a repository that predates the fixes and
+        # reports them as unfixed; without the first it answers a narrower
+        # question than the verification it is repeating.
         PATH="$ACTION_PATH" node "${{ github.action_path }}/../scripts/build-reverify-prompt.js" \
           .ironbee/fix-summary.txt .ironbee/reverify-prompt.txt || true
         if [ -s .ironbee/reverify-prompt.txt ]; then

@@ -28,7 +28,7 @@ Nothing is written to disk for it; the values live only in those steps' environm
 
 ## A web application or an API
 
-`verification_type` (`web` by default, or `api`) is resolved and checked by `resolve-plan.js` and published as the plan's `verification_type` output. On the platform it is the CLI's target word, `ironbee verify run "$VERIFICATION_TYPE"`, in both the verification and the re-verification, a fork's claim included: the CLI's two targets take the same options, so nothing else differs. On the runner, an API is verified with the backend DevTools, whose protocol calls are the backend cycle's evidence: the `Configure IronBee` step turns `backend` on and `browser` off after the `ironbee_extra_config` merge, so no setting brings the browser back, and the Playwright cache and the Chromium install are skipped. The local prompt says the application is an API verified by calling it, and asks for requests and responses as evidence instead of screenshots. A deployed API answering 401 or 403 to the reachability check is a warning, not the deployment-protection refusal, and its advice follows the engine: `app_secret_headers` or `verification_prompt` on the platform, `verification_prompt` alone on the runner, where the headers do nothing. The fix round's prompt reads the type too.
+`verification_type` (`web` by default, or `api`) is resolved and checked by `resolve-plan.js` and published as the plan's `verification_type` output. On the platform it is the CLI's target word, `ironbee verify run "$VERIFICATION_TYPE"`, in both the verification and the re-verification, a fork's claim included: the CLI's two targets take the same options, so nothing else differs. On the runner, an API is verified with the backend DevTools, whose protocol calls are the backend cycle's evidence: the `Configure IronBee` step turns `backend` on and `browser` off after the `ironbee_extra_config` merge, so no setting brings the browser back, and the Playwright cache and the Chromium install are skipped. The local prompt says the application is an API verified by calling it, and asks for requests and responses as evidence instead of screenshots. A deployed API answering 401 or 403 to the reachability check is a warning, not the deployment-protection refusal, and its advice follows the engine: `app_secret_headers` or `verification_context` on the platform, `verification_context` alone on the runner, where the headers do nothing. The fix round's prompt reads the type too.
 
 ## How It Works (local mode)
 
@@ -67,6 +67,8 @@ scripts/
                           #   the job's `publicUrl` when it is a plain https address, else the console session
   build-report.js         # report markdown, from artifacts (local) or a job body (platform)
   build-fix-prompt.js     # fix-only prompt built from a failing verdict
+  build-verify-prompt.js  # a platform run's prompt: the prompt, then verification_context
+                          #   under its own heading
   fix-paths.js            # the paths a fix touched: a tree snapshot before it, the diff
                           #   after it, and the staging of those paths alone
   watch-app.js            # runs the CLI while it waits for the application this action
@@ -103,7 +105,7 @@ Grouped by area in `action.yml`, in this order, and the README table mirrors it.
 **IronBee — config & hygiene:** `ironbee_extra_config` (raw JSON, deep-merged into `.ironbee/config.json`), `ironbee_exclude_files`
 **Claude auth (one required):** `anthropic_api_key`, `claude_code_oauth_token`
 **Claude Code — install & runtime (local only):** `claude_code_cli_version`, `claude_code_model`, `claude_code_max_turns`, `claude_code_args`
-**What to verify:** `verification_type`, `verification_prompt`, `verification_apply_fix`
+**What to verify:** `verification_type`, `verification_prompt`, `verification_context`, `verification_apply_fix`
 **App:** `app_install_command`, `app_build_command`, `app_start_command`, `app_url`, `app_port`, `app_wait_seconds`, `app_headers`, `app_secret_headers`
 **GitHub:** `github_token`
 **Options:** `working_directory`, `verbose`
@@ -178,6 +180,7 @@ copied into `fallback`.
 - Every step that calls `gh` sets `GH_HOST` from the `github-host` step and hands the token as both `GH_TOKEN` and `GH_ENTERPRISE_TOKEN` (`gh` reads the first on github.com and `*.ghe.com`, the second on a GitHub Enterprise Server); `tests/action-inputs.test.js` fails on a `gh` step without them
 - PR comment includes a session-level IronBee Console link (above the verdict badge) and a per-cycle verification link (`?activityId=…&verificationId=…`) under each cycle heading; host from `ironbee_console_url`, or derived from the collector's stage when that is unset
 - User prompt passed via env var to prevent shell command substitution
+- `verification_context` goes with every prompt and a comment's prompt never replaces it: a section of its own in the local prompt, and after the prompt under its own heading on the platform (`build-verify-prompt.js`), in the re-verification too. Empty sends exactly what a run sent before it existed
 - IronBee API key never written to `.ironbee/config.json`; provided as `IRONBEE_API_KEY` env on the `ironbee install` and `claude` steps so hooks and MCP subprocesses inherit it
 - No heredocs in action.yml — all content written via echo/printf to avoid YAML parsing issues
 - Trigger-aware: adapts prompt and fix behavior based on event type

@@ -19,6 +19,7 @@
 'use strict';
 
 const fs = require('fs');
+const { buildVerifyPrompt } = require('./build-verify-prompt');
 
 /**
  * The API's cap on a job prompt. Mirrored rather than imported — this
@@ -69,8 +70,9 @@ function clip(text, budget) {
 }
 
 /**
- * The caller's own prompt keeps its full length, and the fix note takes what is
- * left. That order is deliberate: the caller's prompt was accepted by the first
+ * The caller's own text, the prompt and the context as the first verification
+ * sent them, keeps its full length, and the fix note takes what is left. That
+ * order is deliberate: the caller's text was accepted by the first
  * verification, so clipping it here would make the second run answer a narrower
  * question than the first — a difference in the verdict that nothing in the
  * report would explain.
@@ -78,8 +80,8 @@ function clip(text, budget) {
  * With no room left the note is dropped rather than squeezed, which is the
  * behaviour the action had before this existed.
  */
-function buildReverifyPrompt({ userPrompt, fixSummary }) {
-  const user = String(userPrompt == null ? '' : userPrompt).trim();
+function buildReverifyPrompt({ userPrompt, userContext, fixSummary }) {
+  const user = buildVerifyPrompt({ userPrompt, userContext }).trim();
   const summary = String(fixSummary == null ? '' : fixSummary).trim();
 
   if (summary.length === 0) {
@@ -103,6 +105,7 @@ function main() {
 
   const prompt = buildReverifyPrompt({
     userPrompt: process.env.USER_PROMPT,
+    userContext: process.env.USER_CONTEXT,
     fixSummary,
   });
 
