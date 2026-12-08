@@ -130,6 +130,12 @@ test('watch: dead only once the port has stayed closed for the grace after the e
   // The port opening inside the grace is the application, up.
   const opening = ['dead', 'dead', 'up'];
   assert.equal(await watch({ look: async () => opening.shift(), stopped: () => false, ...clock(1000) }), 'up');
+
+  // A look that is not dead starts the grace over.
+  const broken = clock(1000);
+  const looksBroken = ['dead', 'dead', 'starting', 'dead'];
+  assert.equal(await watch({ look: async () => looksBroken.shift() || 'dead', stopped: () => false, ...broken }), 'dead');
+  assert.equal(broken.now(), 3000 + EXIT_GRACE_MS);
 });
 
 test('arguments: the flags before --, the command after; a port that is not one is none', () => {

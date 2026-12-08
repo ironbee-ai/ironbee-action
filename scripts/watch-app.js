@@ -31,7 +31,8 @@ const POLL_MS = 1000;
 const PROBE_TIMEOUT_MS = 1000;
 // What the command started can still open the port just after the command
 // itself ended (a container's published port, a bridge to it), so an exit
-// counts once the port has stayed closed this long after it.
+// counts once every look for this long, from the first to see it, found the
+// port closed.
 const EXIT_GRACE_MS = 5000;
 
 // Colour and cursor sequences, which an annotation shows as text.
@@ -151,11 +152,11 @@ function sleep(ms) {
 }
 
 /**
- * Looks every `intervalMs` until a look says `up` or `handed-off`, or says
- * `dead` and still does `graceMs` later, or until `stopped()` says the command
- * has ended; resolves what it saw last.
+ * Looks every `intervalMs` until a look says `up` or `handed-off`, or looks
+ * have said `dead` without a break for `graceMs`, or until `stopped()` says the
+ * command has ended; resolves what it saw last.
  */
-async function watch({ look, stopped, intervalMs = POLL_MS, graceMs = EXIT_GRACE_MS, wait = sleep, now = Date.now }) {
+async function watch({ look, stopped, intervalMs = POLL_MS, graceMs = EXIT_GRACE_MS, wait = sleep, now = () => performance.now() }) {
   let deadSince = null;
   for (;;) {
     if (stopped()) {
@@ -167,7 +168,9 @@ async function watch({ look, stopped, intervalMs = POLL_MS, graceMs = EXIT_GRACE
       if (now() - deadSince >= graceMs) {
         return state;
       }
-    } else if (state !== 'starting') {
+    } else if (state === 'starting') {
+      deadSince = null;
+    } else {
       return state;
     }
     await wait(intervalMs);
