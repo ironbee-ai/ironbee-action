@@ -2247,12 +2247,21 @@ test('re-verification: an app_restart_command is not watched', () => {
 });
 
 // The restarted application sees the job's environment as the first start did:
-// nothing of the watch, and a port variable of its own left as it was.
+// a port variable of its own left as it was, and one named as the watch's is
+// too, which it would not be were the watch's set before the restart.
 test('re-verification: the restarted application gets no port of the action\'s', () => {
-  const run = watchedReverify({ APP_RESTART_COMMAND: '', APP_PORT: '8081', APP_START_COMMAND: 'env > app-env.txt; sleep 30' }, 2);
-  waitFor(() => fs.existsSync(path.join(run.dir, 'app-env.txt')));
-  const seen = fs.readFileSync(path.join(run.dir, 'app-env.txt'), 'utf8');
-  assert.match(seen, /^APP_PORT=8081$/m);
-  assert.doesNotMatch(seen, /^WATCH_PORT=/m);
-  spawnSync('bash', ['-c', `kill -- -"$(cat ${quote(path.join(run.dir, '.ironbee', 'app.pid'))})"`]);
+  const run = watchedReverify({
+    APP_RESTART_COMMAND: '',
+    APP_PORT: '8081',
+    WATCH_PORT: 'the job\'s own',
+    APP_START_COMMAND: 'env > app-env.tmp && mv app-env.tmp app-env.txt; sleep 30',
+  }, 2);
+  try {
+    waitFor(() => fs.existsSync(path.join(run.dir, 'app-env.txt')));
+    const seen = fs.readFileSync(path.join(run.dir, 'app-env.txt'), 'utf8');
+    assert.match(seen, /^APP_PORT=8081$/m);
+    assert.match(seen, /^WATCH_PORT=the job's own$/m);
+  } finally {
+    spawnSync('bash', ['-c', `kill -- -"$(cat ${quote(path.join(run.dir, '.ironbee', 'app.pid'))})"`]);
+  }
 });
