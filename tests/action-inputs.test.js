@@ -111,7 +111,7 @@ function tableEntries(name) {
 // "the author chose this" can be told from "the default arrived". A drifted
 // pair names the input in a warning on every run, and a reader who sees the
 // line every time stops reading it.
-for (const table of ['LOCAL_ONLY_INPUTS', 'PLATFORM_ONLY_INPUTS']) {
+for (const table of ['LOCAL_ONLY_INPUTS', 'PLATFORM_ONLY_INPUTS', 'ADDRESS_TARGET_INPUTS', 'DEVICE_TARGET_INPUTS']) {
   test(`${table}: every entry names a real input, with its declared default`, () => {
     const entries = tableEntries(table);
     assert.ok(entries.length > 0);
@@ -598,7 +598,7 @@ test('action.yml: a refused --fix is answered on the pull request when the platf
   const exit = body.indexOf('exit 0', publishes);
   assert.ok(publishes !== -1 && refused > publishes && refused < exit);
   const answer = body.slice(refused, exit);
-  assert.match(answer, /build-report\.js" --fix-off-note > \.ironbee-fix-off\.txt/);
+  assert.match(answer, /build-report\.js" --fix-off-note --fix-unsupported "\$FIX_UNSUPPORTED_TYPE" > \.ironbee-fix-off\.txt/);
   assert.match(answer, /gh api "repos\/\$\{\{ github\.repository \}\}\/issues\/\$\{PR_NUMBER\}\/comments" \\\n\s+-F "body=@\.ironbee-fix-off\.txt"/);
   assert.match(header('Answer a malformed command'), /GH_TOKEN: \$\{\{ inputs\.github_token \}\}/);
   assert.match(header('Post the report on the pull request'), /GH_TOKEN: \$\{\{ inputs\.github_token \}\}/);
@@ -1388,7 +1388,9 @@ test("action.yml: every call of node, npm, npx, ironbee or claude runs with the 
 test("action.yml: the application's commands keep the job's PATH", () => {
   const runs = /bash -c "\$APP_|bash "\$APP_START_COMMAND"/;
   const runners = STEPS.filter((s) => runs.test(s.script));
-  assert.deepEqual(runners.map((s) => s.name), ['Start the application', 'Re-verify after the fix', "Collect the application's own logs"]);
+  assert.deepEqual(runners.map((s) => s.name), [
+    'Build the application for the device', 'Start the application', 'Re-verify after the fix', "Collect the application's own logs",
+  ]);
   for (const s of runners) {
     assert.doesNotMatch(s.script, /^\s*export PATH=/m, s.name);
     for (const line of s.script.split('\n').filter((candidate) => runs.test(candidate))) {
@@ -2409,4 +2411,202 @@ test('re-verification: the restarted application gets no port of the action\'s',
   } finally {
     spawnSync('bash', ['-c', `kill -- -"$(cat ${quote(path.join(run.dir, '.ironbee', 'app.pid'))})"`]);
   }
+});
+
+// ─── An iOS application ──────────────────────────────────────────────────────
+
+// The boot is started first of all and waited for right before the CLI, so the
+// CLI install and the build run while the simulator boots.
+test('action.yml: the simulator boots right after the plan and is waited for right before the verification', () => {
+  const names = STEPS.map((s) => s.name);
+  const boot = names.indexOf('Boot the iOS simulator');
+  const build = names.indexOf('Build the application for the device');
+  const wait = names.indexOf('Wait for the iOS simulator');
+  const verify = names.indexOf('Run platform verification');
+  assert.equal(boot, names.indexOf('Resolve the verification plan') + 1);
+  assert.ok(boot < names.indexOf('Install IronBee CLI'));
+  assert.ok(names.indexOf('Install IronBee CLI') < build && build < wait);
+  assert.equal(wait, verify - 1);
+
+  assert.match(STEPS[boot].header, /\n\s+id: simulator\n\s+if: steps\.plan\.outputs\.verification_type == 'ios'\n/);
+  assert.match(STEPS[boot].header, /\n\s+DEVICE_NAME: \$\{\{ inputs\.device_name \}\}$/);
+  assert.match(STEPS[boot].script, /\n\s+node "\$\{\{ github\.action_path \}\}\/scripts\/ios-simulator\.js" boot$/);
+  assert.match(STEPS[wait].header, /\n\s+if: steps\.plan\.outputs\.verification_type == 'ios'\n/);
+  assert.match(STEPS[wait].header, /\n\s+DEVICE_UDID: \$\{\{ steps\.simulator\.outputs\.udid \}\}$/);
+  assert.match(STEPS[wait].script, /\n\s+node "\$\{\{ github\.action_path \}\}\/scripts\/ios-simulator\.js" wait "\$DEVICE_UDID"$/);
+  assert.match(STEPS[build].header, /\n\s+if: steps\.plan\.outputs\.target_kind == 'device'\n/);
+  // The CLI gets the simulator the boot step chose.
+  assert.match(header('Run platform verification'), /\n\s+DEVICE_UDID: \$\{\{ steps\.simulator\.outputs\.udid \}\}\n/);
+});
+
+// One the action booted is shut down whatever happened, before the gate; one
+// that was running before the job is left as it was.
+test('action.yml: a simulator the action booted is shut down at the end, before the gate', () => {
+  const names = STEPS.map((s) => s.name);
+  const shut = names.indexOf('Shut down the iOS simulator');
+  assert.ok(shut > names.indexOf('Run platform verification'));
+  assert.ok(shut < names.length - 1);
+  assert.match(STEPS[shut].header, /\n\s+if: always\(\) && steps\.simulator\.outputs\.booted == 'true'\n/);
+  assert.match(STEPS[shut].script, /xcrun simctl shutdown "\$DEVICE_UDID" \|\| echo "::warning::/);
+});
+
+/** The device build step, run with `env`: its status and what it printed. */
+function deviceBuild(env) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'device-build-'));
+  try {
+    const out = runPiece('Build the application for the device', 'if [ -n "$APP_INSTALL_COMMAND" ]', null, {}, dir,
+      { APP_INSTALL_COMMAND: '', APP_BUILD_COMMAND: '', APP_PATH: '', ...env });
+    return { dir, status: 0, out };
+  } catch (error) {
+    return { dir, status: error.status, out: String(error.stdout) };
+  }
+}
+
+test('device build: installs, then builds, and starts nothing', () => {
+  const run = deviceBuild({
+    APP_INSTALL_COMMAND: 'echo installed >> steps.txt',
+    APP_BUILD_COMMAND: 'echo built >> steps.txt; mkdir -p "build/My App.app"',
+    APP_PATH: 'build/My App.app',
+  });
+  assert.equal(run.status, 0, run.out);
+  assert.equal(fs.readFileSync(path.join(run.dir, 'steps.txt'), 'utf8'), 'installed\nbuilt\n');
+  const body = step('Build the application for the device');
+  assert.doesNotMatch(body, /nohup|app\.pid|APP_START_COMMAND/);
+  // The build is the pull request's code: nothing of IronBee's reaches it.
+  assert.doesNotMatch(header('Build the application for the device'), /IRONBEE_|ANTHROPIC|CLAUDE_CODE|ACTION_BIN/);
+});
+
+test('device build: a failed build fails the step, and a missing app_path is named', () => {
+  assert.equal(deviceBuild({ APP_BUILD_COMMAND: 'exit 65' }).status, 65);
+  const missing = deviceBuild({ APP_BUILD_COMMAND: 'true', APP_PATH: 'build/Other.app' });
+  assert.equal(missing.status, 1);
+  assert.match(missing.out, /^::error::app_path 'build\/Other\.app' is not there after the build: name the \.app app_build_command writes, relative to working_directory$/m);
+  // app_id alone: nothing built here is installed, so nothing is checked.
+  assert.equal(deviceBuild({}).status, 0);
+});
+
+/** The platform step from its arguments to the CLI, with no port to watch, as for a device. */
+function devicePlatformCall(env) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'device-call-'));
+  fs.mkdirSync(path.join(dir, '.ironbee'));
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'ironbee-stub-'));
+  fs.writeFileSync(path.join(bin, 'ironbee'), [
+    '#!/usr/bin/env bash',
+    'printf \'argv=%s\\n\' "$*"',
+    'printf \'proof=%s\\n\' "${IRONBEE_CLAIM_PROOF:-}"',
+    '',
+  ].join('\n'), { mode: 0o755 });
+  runPiece('Run platform verification', 'ARGS=()', 'EXIT_CODE=$?', { 'github.action_path': ROOT, 'steps.plan.outputs.target_port': '' }, dir, {
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    USER_PROMPT: '',
+    INPUT_APP_SECRET_HEADERS: '',
+    VERIFICATION_TYPE: 'ios',
+    ...env,
+  });
+  return fs.readFileSync(path.join(dir, '.ironbee', 'raw-output.txt'), 'utf8');
+}
+
+test('platform run: an iOS application\'s CLI call names the simulator by its udid', () => {
+  const keyed = devicePlatformCall({ CLAIM: 'false', CLAIM_PROOF_PATH: '', CLI_ARGS: '--app\nbuild/My App.app\n--pr\n7\n--json', DEVICE_UDID: 'SIM-UDID-1' });
+  assert.match(keyed, /^argv=verify run ios --app build\/My App\.app --pr 7 --json --device SIM-UDID-1$/m);
+
+  // A fork's claim: the same call, the proof in the environment alone.
+  const proofPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'proof-')), 'proof');
+  fs.writeFileSync(proofPath, 'ef'.repeat(32), { mode: 0o600 });
+  const claimed = devicePlatformCall({ CLAIM: 'true', CLAIM_PROOF_PATH: proofPath, CLI_ARGS: '--app\nbuild/My.app\n--pr\n7\n--json', DEVICE_UDID: 'SIM-UDID-1' });
+  assert.match(claimed, /^argv=verify run ios --app build\/My\.app --pr 7 --json --device SIM-UDID-1$/m);
+  assert.match(claimed, new RegExp(`^proof=${'ef'.repeat(32)}$`, 'm'));
+
+  // No simulator, no --device: a web application's call is as before.
+  assert.doesNotMatch(platformCall({ CLAIM: 'false', VERIFICATION_TYPE: 'web' }), /--device/);
+});
+
+// The report and its note on the pull request name the type, from the plan.
+test('action.yml: the report says when the type has no fix round, read from the plan', () => {
+  for (const name of ['Build the verification report', 'Post the report on the pull request']) {
+    assert.match(header(name),
+      /\n\s+FIX_UNSUPPORTED_TYPE: \$\{\{ steps\.plan\.outputs\.fix_unsupported == 'true' && steps\.plan\.outputs\.verification_type \|\| '' \}\}/, name);
+  }
+  assert.match(step('Build the verification report'), /--claim-refusal "[^\n]+" \\\n\s+--fix-unsupported "\$FIX_UNSUPPORTED_TYPE" \\\n/);
+});
+
+test('report: an iOS job\'s report says that nothing is fixed, and so does the note a refused --fix posts', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ios-report-'));
+  fs.mkdirSync(path.join(dir, '.ironbee', 'artifacts'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.ironbee', 'artifacts', 'job.json'), JSON.stringify({
+    id: 'job-ios',
+    status: 'succeeded',
+    attempt: 'sess-ios',
+    input: { type: 'ios', tunnel: {}, app: { id: 'com.example.textream' }, device: { name: 'iPhone 17', os: 'iOS 26.2' } },
+    result: { status: 'fail', summary: 'The script stops scrolling', issues: ['scrolling stops at the page break'] },
+  }));
+  runPiece('Build the verification report', 'BODY_FILE=', null, {
+    'steps.plan.outputs.mode': 'platform',
+    'github.action_path': ROOT,
+    'steps.install-cli.outputs.ironbee-version': '0.60.0',
+    'steps.plan.outputs.console_url': 'console.ironbee.dev',
+    'steps.job.outputs.failure_code': '',
+    'steps.job.outputs.claim_refusal': '',
+    "steps.plan.outputs.fix_refused == 'true' && '--fix-off' || ''": '',
+    'steps.upload-artifacts.outputs.artifact-url': '',
+    'steps.verdict.outputs.session_id': '',
+  }, dir, {
+    FAILURE_MESSAGE: '',
+    JOB_URL: '',
+    EARLIER_JOB_URL: '',
+    FIX_UNSUPPORTED_TYPE: 'ios',
+    GITHUB_OUTPUT: path.join(dir, 'output'),
+    GITHUB_STEP_SUMMARY: path.join(dir, 'summary'),
+  });
+  const report = fs.readFileSync(path.join(dir, '.ironbee', 'report.md'), 'utf8');
+  assert.match(report, /❌ \*\*FAIL\*\*/);
+  assert.match(report, /^> ℹ️ Fixes are not applied for `ios` verifications: this run verified and reported, and changed nothing\.$/m);
+  assert.match(report, /https:\/\/console\.ironbee\.dev\/sessions\/sess-ios/);
+  assert.match(report, /- scrolling stops at the page break/);
+
+  // A comment's --fix when the platform publishes: the one line, the type's.
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'gh-stub-'));
+  const posted = path.join(bin, 'posted');
+  fs.writeFileSync(path.join(bin, 'gh'), [
+    '#!/usr/bin/env bash',
+    `for arg in "$@"; do case "$arg" in body=@*) cat "\${arg#body=@}" > ${quote(posted)} ;; esac; done`,
+    '',
+  ].join('\n'), { mode: 0o755 });
+  runPiece('Post the report on the pull request', 'if [ "$PLATFORM_PUBLISHES" = "true" ]; then', '# Updated in place',
+    { 'github.action_path': ROOT, 'github.repository': 'ironbee-ai/textream' }, dir,
+    { PATH: `${bin}${path.delimiter}${process.env.PATH}`, PLATFORM_PUBLISHES: 'true', FIX_REFUSED: 'true', FIX_UNSUPPORTED_TYPE: 'ios', PR_NUMBER: '7' });
+  assert.equal(fs.readFileSync(posted, 'utf8').trim(), '> ℹ️ Fixes are not applied for `ios` verifications: this run verified and reported, and changed nothing.');
+});
+
+/** A step's one-line `if:`. */
+function lineConditionOf(name) {
+  return header(name).match(/\n\s+if: (.*)\n/)[1];
+}
+
+// The plan's own answer for an iOS run that fails, with fixing on and a
+// credential: the fix round and the verification after it are skipped.
+test('outcome: an iOS run that fails runs no fix round and no re-verification, whatever the credential', () => {
+  const { resolvePlan } = require('../scripts/resolve-plan.js');
+  const outputs = (overrides) => {
+    const plan = resolvePlan({
+      ironbeeApiKey: 'ib-key', anthropicApiKey: 'sk-ant', fix: 'true', verificationMode: 'auto', repositoryPrivate: 'true',
+      isFork: 'false', eventName: 'pull_request', prNumber: '7', ...overrides,
+    });
+    assert.equal(plan.ok, true, plan.errors.join(' '));
+    return {
+      'steps.plan.outputs.mode': plan.mode,
+      'steps.plan.outputs.can_fix': String(plan.canFix),
+      'steps.plan.outputs.needs_app': String(plan.needsApp),
+      'steps.job.outputs.verdict': 'fail',
+    };
+  };
+  const ios = outputs({ verificationType: 'ios', appPath: 'build/Textream.app', verificationMode: 'platform' });
+  for (const name of ['Install Claude Code CLI for the fix round', 'Fix the reported issues', 'Re-verify after the fix']) {
+    assert.equal(evaluate(lineConditionOf(name), ios), false, name);
+  }
+  // A web application on the runner, with the same settings, fixes.
+  const web = outputs({ verificationMode: 'platform', appStartCommand: 'npm start', appPort: '3000' });
+  assert.equal(evaluate(lineConditionOf('Fix the reported issues'), web), true);
+  assert.equal(evaluate(lineConditionOf('Re-verify after the fix'), { ...web, 'steps.platform-fix.outputs.fixed': 'true' }), true);
+  assert.equal(evaluate(lineConditionOf('Re-verify after the fix'), { ...ios, 'steps.platform-fix.outputs.fixed': 'true' }), false);
 });

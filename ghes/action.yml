@@ -156,11 +156,13 @@ inputs:
   # ── What to verify, and what to do about it ────────────────────────
   verification_type:
     description: >-
-      What is verified — one of: web, api. "web" verifies a web application in
+      What is verified — one of: web, api, ios. "web" verifies a web application in
       a browser. "api" verifies an API by calling it (HTTP, GraphQL, gRPC,
       WebSocket), on the platform and on this runner alike; on this runner it
       turns the backend DevTools on and the browser DevTools off, and installs
-      no browser.
+      no browser. "ios" verifies the iOS application app_path names on a
+      simulator of this runner, a macOS one with the Xcode the application
+      needs. It runs on the platform only, and no fix round follows it.
     required: false
     default: 'web'
   verification_prompt:
@@ -204,7 +206,10 @@ inputs:
     required: false
     default: ''
   app_build_command:
-    description: 'Command to build the application before verification (e.g. "npm run build").'
+    description: >-
+      Command to build the application before verification (e.g. "npm run
+      build"). For verification_type ios it builds the .app app_path names, in
+      a step of its own while the simulator boots.
     required: false
     default: ''
   app_start_command:
@@ -276,6 +281,27 @@ inputs:
       Request headers whose values are secret — a deployment-protection bypass,
       an environment token. One "Name: value" per line, from a GitHub secret.
       Encrypted by the service and never read back.
+    required: false
+    default: ''
+  app_path:
+    description: >-
+      For verification_type ios: the .app app_build_command builds for the
+      simulator, relative to working_directory. It is installed on the
+      simulator before the job. A pull request from a fork needs it to claim.
+    required: false
+    default: ''
+  app_id:
+    description: >-
+      For verification_type ios: the application's bundle id. Empty reads it
+      from app_path. Given alone, nothing is installed and the simulator must
+      already have the application.
+    required: false
+    default: ''
+  device_name:
+    description: >-
+      For verification_type ios: the simulator, by name (e.g. "iPhone 17 Pro"),
+      on the newest iOS runtime of the runner's Xcode that offers it. Empty
+      takes the newest iPhone.
     required: false
     default: ''
 
@@ -518,6 +544,9 @@ runs:
         INPUT_APP_WAIT_SECONDS: ${{ inputs.app_wait_seconds }}
         INPUT_APP_HEADERS: ${{ inputs.app_headers }}
         INPUT_APP_SECRET_HEADERS: ${{ inputs.app_secret_headers }}
+        INPUT_APP_PATH: ${{ inputs.app_path }}
+        INPUT_APP_ID: ${{ inputs.app_id }}
+        INPUT_DEVICE_NAME: ${{ inputs.device_name }}
         INPUT_IRONBEE_PROJECT: ${{ inputs.ironbee_project }}
         # The deployment environment is the one GitHub actually hands us, and
         # only on a deployment event. A job's own `environment:` key reaches the
@@ -618,6 +647,22 @@ runs:
         export PARENT_SHA
 
         node "${{ github.action_path }}/../scripts/resolve-plan.js"
+
+    # ── An iOS application's simulator ─────────────────────────────────
+    #
+    # Its boot is started here, first of all, and waited for right before the
+    # verification, so it goes on while the CLI installs and the application
+    # builds. Which simulator is decided by the script, from simctl's own list.
+    - name: Boot the iOS simulator
+      id: simulator
+      if: steps.plan.outputs.verification_type == 'ios'
+      shell: bash
+      env:
+        ACTION_BIN: ${{ steps.node.outputs.path }}
+        DEVICE_NAME: ${{ inputs.device_name }}
+      run: |
+        export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
+        node "${{ github.action_path }}/../scripts/ios-simulator.js" boot
 
     # ── Preflight: refuse what cannot work, before installing anything ─
     - name: Check the deployment is reachable
@@ -1129,6 +1174,34 @@ runs:
 
     # ── Platform verification ──────────────────────────────────────────
     #
+    # An application on a device is built and not started: the CLI installs
+    # what the build wrote. It runs on the job's own PATH, as the start does,
+    # and with nothing of IronBee's in its environment.
+    - name: Build the application for the device
+      if: steps.plan.outputs.target_kind == 'device'
+      shell: bash
+      working-directory: ${{ inputs.working_directory }}
+      env:
+        APP_INSTALL_COMMAND: ${{ inputs.app_install_command }}
+        APP_BUILD_COMMAND: ${{ inputs.app_build_command }}
+        APP_PATH: ${{ inputs.app_path }}
+      run: |
+        if [ -n "$APP_INSTALL_COMMAND" ]; then
+          echo "::group::Installing application dependencies"
+          bash -c "$APP_INSTALL_COMMAND"
+          echo "::endgroup::"
+        fi
+        if [ -n "$APP_BUILD_COMMAND" ]; then
+          echo "::group::Building the application"
+          bash -c "$APP_BUILD_COMMAND"
+          echo "::endgroup::"
+        fi
+        # Said here, by the input's name, rather than by the CLI after the wait.
+        if [ -n "$APP_PATH" ] && [ ! -d "$APP_PATH" ]; then
+          echo "::error::app_path '$APP_PATH' is not there after the build: name the .app app_build_command writes, relative to working_directory"
+          exit 1
+        fi
+
     # The application is started here only for a tunnel target: a deployed URL
     # was started by whoever deployed it. It runs in the background for the
     # length of the step, and is stopped by the teardown at the very end —
@@ -1180,6 +1253,17 @@ runs:
         set +m
         echo "Started the application (pid $(cat .ironbee/app.pid)); waiting for it happens in the CLI"
 
+    # The boot started before the build, finished here. The CLI then finds it booted.
+    - name: Wait for the iOS simulator
+      if: steps.plan.outputs.verification_type == 'ios'
+      shell: bash
+      env:
+        ACTION_BIN: ${{ steps.node.outputs.path }}
+        DEVICE_UDID: ${{ steps.simulator.outputs.udid }}
+      run: |
+        export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
+        node "${{ github.action_path }}/../scripts/ios-simulator.js" wait "$DEVICE_UDID"
+
     - name: Run platform verification
       id: platform-verify
       if: steps.plan.outputs.mode == 'platform'
@@ -1195,8 +1279,10 @@ runs:
         INPUT_APP_SECRET_HEADERS: ${{ inputs.app_secret_headers }}
         CLAIM: ${{ steps.plan.outputs.claim }}
         CLAIM_PROOF_PATH: ${{ steps.claim-proof.outputs.proof_path }}
-        # The CLI's target word, `web` or `api`, checked by the plan.
+        # The CLI's target word, checked by the plan.
         VERIFICATION_TYPE: ${{ steps.plan.outputs.verification_type }}
+        # The simulator the action booted, for an iOS application.
+        DEVICE_UDID: ${{ steps.simulator.outputs.udid }}
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         mkdir -p .ironbee/artifacts
@@ -1228,6 +1314,11 @@ runs:
             ARGS+=("$line")
           fi
         done < <(node "${{ github.action_path }}/../scripts/resolve-plan.js" --secret-header-args "--claim=$CLAIM")
+
+        # By its udid, which names one simulator where a name can match several.
+        if [ -n "$DEVICE_UDID" ]; then
+          ARGS+=("--device" "$DEVICE_UDID")
+        fi
 
         # A fork's claim: the proof reaches the CLI through its environment,
         # never its arguments, which the process list shows.
@@ -1748,6 +1839,8 @@ runs:
         FAILURE_MESSAGE: ${{ steps.job.outputs.failure_message }}
         JOB_URL: ${{ steps.job-reverified.outputs.job_url || steps.job.outputs.job_url }}
         EARLIER_JOB_URL: ${{ steps.job-reverified.outputs.job_url && steps.job.outputs.job_url || '' }}
+        # The type, when fixing is on and the type has no fix round; empty otherwise.
+        FIX_UNSUPPORTED_TYPE: ${{ steps.plan.outputs.fix_unsupported == 'true' && steps.plan.outputs.verification_type || '' }}
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         BODY_FILE="$(pwd)/.ironbee/report.md"
@@ -1763,6 +1856,7 @@ runs:
             --failure-code "${{ steps.job.outputs.failure_code }}" \
             --failure-message "$FAILURE_MESSAGE" \
             --claim-refusal "${{ steps.job.outputs.claim_refusal }}" \
+            --fix-unsupported "$FIX_UNSUPPORTED_TYPE" \
             ${{ steps.plan.outputs.fix_refused == 'true' && '--fix-off' || '' }} \
             > "$BODY_FILE"
         else
@@ -1797,6 +1891,7 @@ runs:
         # The job the report was built from: the re-verified one when it ran.
         PLATFORM_PUBLISHES: ${{ steps.job-reverified.outputs.platform_publishes || steps.job.outputs.platform_publishes }}
         FIX_REFUSED: ${{ steps.plan.outputs.fix_refused }}
+        FIX_UNSUPPORTED_TYPE: ${{ steps.plan.outputs.fix_unsupported == 'true' && steps.plan.outputs.verification_type || '' }}
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         # The platform writes this run on the pull request itself (a check,
@@ -1805,9 +1900,10 @@ runs:
         if [ "$PLATFORM_PUBLISHES" = "true" ]; then
           echo "::notice::the platform publishes this run on the pull request itself; the report stays in the step summary"
           # The platform's publication says nothing of fixing, so a comment's
-          # --fix this workflow did not apply is answered in one line of its own.
+          # --fix this workflow did not apply is answered in one line of its
+          # own, the type's when the type has no fix round.
           if [ "$FIX_REFUSED" = "true" ]; then
-            node "${{ github.action_path }}/../scripts/build-report.js" --fix-off-note > .ironbee-fix-off.txt
+            node "${{ github.action_path }}/../scripts/build-report.js" --fix-off-note --fix-unsupported "$FIX_UNSUPPORTED_TYPE" > .ironbee-fix-off.txt
             gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
               -F "body=@.ironbee-fix-off.txt" >/dev/null \
               || echo "::warning::could not post on the pull request that fixing is off in this workflow; the step summary says so"
@@ -2028,6 +2124,17 @@ runs:
           ${{ inputs.working_directory }}/.ironbee/artifacts/app-service-logs.txt
         if-no-files-found: ignore
         retention-days: 30
+
+    # A simulator the action booted is shut down again, as the CLI does with one
+    # it boots, so a self-hosted Mac keeps none running after the job. One that
+    # was running before the job is left running.
+    - name: Shut down the iOS simulator
+      if: always() && steps.simulator.outputs.booted == 'true'
+      shell: bash
+      env:
+        DEVICE_UDID: ${{ steps.simulator.outputs.udid }}
+      run: |
+        xcrun simctl shutdown "$DEVICE_UDID" || echo "::warning::could not shut down the simulator $DEVICE_UDID"
 
     # Replaces the "started" reaction with the outcome, so the comment carries
     # the answer at a glance. Before the gate rather than after it: the gate is
