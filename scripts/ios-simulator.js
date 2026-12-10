@@ -204,7 +204,8 @@ function needsBoot(state) {
 
 /** Runs `xcrun` with `args`, its output captured. */
 function runXcrun(args, timeoutMs) {
-  const result = spawnSync('xcrun', args, { encoding: 'utf8', timeout: timeoutMs });
+  // `simctl list -j` on a Mac with many runtimes and devices outgrows Node's 1 MiB default.
+  const result = spawnSync('xcrun', args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 });
   return {
     status: result.status,
     stdout: result.stdout || '',
