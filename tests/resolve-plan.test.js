@@ -1497,7 +1497,7 @@ test('type: an unknown value is refused, naming the input and the values it take
   for (const value of ['graphql', 'browser', 'web,api']) {
     const plan = resolvePlan(input({ verificationType: value }));
     assert.equal(plan.ok, false, value);
-    assert.ok(plan.errors.includes(`verification_type must be one of web, api, ios (got '${value}')`), plan.errors.join(' | '));
+    assert.ok(plan.errors.includes(`verification_type must be one of web, api, ios, android (got '${value}')`), plan.errors.join(' | '));
   }
 });
 
@@ -1575,7 +1575,7 @@ test('type: the plan output carries it', () => {
   assert.match(api.result.stdout, /^Verifying an API, by calling it$/m);
   const refused = run({ INPUT_VERIFICATION_TYPE: 'soap' });
   assert.equal(refused.result.status, 1);
-  assert.match(refused.result.stdout, /^::error::verification_type must be one of web, api, ios \(got 'soap'\)$/m);
+  assert.match(refused.result.stdout, /^::error::verification_type must be one of web, api, ios, android \(got 'soap'\)$/m);
 });
 
 // ─── An iOS application ──────────────────────────────────────────────────────
@@ -1676,9 +1676,16 @@ test('ios: the inputs of a web application or an API are refused, each by name',
 test('type: a web application or an API refuses the device inputs, by name', () => {
   const plan = resolvePlan(input({ appPath: 'build/Textream.app', deviceName: 'iPhone 17' }));
   assert.equal(plan.ok, false);
-  assert.deepEqual(plan.errors, ['these inputs apply to verification_type ios only: app_path, device_name']);
+  assert.deepEqual(plan.errors, ['these inputs apply to verification_type ios or android only: app_path, device_name']);
   assert.equal(resolvePlan(input({ verificationType: 'api', appId: 'com.example.textream' })).ok, false);
   assert.equal(resolvePlan(input({ appPath: '', appId: '', deviceName: '' })).ok, true);
+  // The image is Android's alone, and its declared default is no choice.
+  const image = resolvePlan(input({ appPath: 'build/Textream.app', deviceImage: 'google_apis' }));
+  assert.deepEqual(image.errors, [
+    'these inputs apply to verification_type ios or android only: app_path',
+    'these inputs apply to verification_type android only: device_image',
+  ]);
+  assert.equal(resolvePlan(input({ deviceImage: 'google_atd' })).ok, true);
 });
 
 // The verification after a fix would need the application built and installed
@@ -1799,4 +1806,133 @@ test('ios: the plan output carries the device target and the fix line', () => {
   assert.match(result.stdout, /^IronBee verification mode: platform — auto: verification_type ios runs on the IronBee platform only$/m);
   assert.match(result.stdout, /^Target: the application built at build\/Textream\.app, on a device of this runner, through a reverse tunnel$/m);
   assert.match(result.stdout, /^No fix round for verification_type ios: the run reports, and fixes nothing$/m);
+});
+
+// ─── An Android application ──────────────────────────────────────────────────
+//
+// The iOS rules, for an .apk on an Android device: built on the runner,
+// installed by the CLI, verified on the platform alone, and never fixed.
+
+/** A run that verifies an Android application built at app_path. */
+function androidRun(overrides) {
+  return input({ verificationType: 'android', appUrl: '', appPort: '', appPath: 'app/build/outputs/apk/debug/app-debug.apk', ...overrides });
+}
+
+const APK = 'app/build/outputs/apk/debug/app-debug.apk';
+
+test('android: a platform run of the built .apk, its package when given, bound as any run is', () => {
+  const plan = resolvePlan(androidRun());
+  assert.equal(plan.ok, true, plan.errors.join(' '));
+  assert.equal(plan.mode, 'platform');
+  assert.equal(plan.verificationType, 'android');
+  assert.deepEqual(plan.target, { kind: 'device', appPath: APK, appId: '' });
+  assert.equal(plan.needsApp, false);
+  assert.deepEqual(plan.cliArgs, ['--app', APK, '--pr', '42', '--json']);
+
+  const full = resolvePlan(androidRun({ appId: 'ai.ironbee.trialapp', deviceName: 'emulator-5556', jobTimeoutMinutes: '20' }));
+  assert.equal(full.ok, true, full.errors.join(' '));
+  assert.deepEqual(full.cliArgs, ['--app', APK, '--app-id', 'ai.ironbee.trialapp', '--timeout', '1200', '--pr', '42', '--json']);
+  const idOnly = resolvePlan(androidRun({ appPath: '', appId: 'ai.ironbee.trialapp' }));
+  assert.deepEqual(idOnly.cliArgs, ['--app-id', 'ai.ironbee.trialapp', '--pr', '42', '--json']);
+  assert.deepEqual(resolvePlan(androidRun({ appPath: '' })).errors, [
+    'verification_type android needs app_path, the application app_build_command builds, or app_id, an application the device already has',
+  ]);
+});
+
+test('android: the platform whatever the repository and the credential, and local refused', () => {
+  for (const repositoryPrivate of ['true', 'false']) {
+    const plan = resolvePlan(androidRun({ repositoryPrivate, anthropicApiKey: 'sk-ant' }));
+    assert.equal(plan.mode, 'platform');
+    assert.equal(plan.modeReason, 'auto: verification_type android runs on the IronBee platform only');
+  }
+  const local = resolvePlan(androidRun({ verificationMode: 'local', anthropicApiKey: 'sk-ant' }));
+  assert.equal(local.ok, false);
+  assert.deepEqual(local.errors, ['verification_type android runs on the IronBee platform only, so verification_mode local is refused: set auto or platform']);
+});
+
+test('android: the inputs of a web application or an API are refused, each by name', () => {
+  const plan = resolvePlan(androidRun({ appPort: '8080', appStartCommand: 'npm start', headers: 'X-E2E: 1' }));
+  assert.equal(plan.ok, false);
+  assert.deepEqual(plan.errors, [
+    'verification_type android installs the built application on a device of this runner and starts nothing, so it takes none '
+    + 'of the inputs of a web application or an API: app_port, app_start_command, app_headers',
+  ]);
+});
+
+// A tag on API 34 or a whole package; anything else is named before anything is installed.
+test('android: device_image takes a tag or a whole sdkmanager package, and names anything else', () => {
+  for (const deviceImage of ['', 'google_atd', 'google_apis', 'google_apis_playstore', 'system-images;android-35;google_apis;x86_64',
+    'system-images;android-34;google_atd;arm64-v8a']) {
+    const plan = resolvePlan(androidRun({ deviceImage }));
+    assert.equal(plan.ok, true, `${deviceImage}: ${plan.errors.join(' ')}`);
+  }
+  for (const deviceImage of ['Google ATD', 'system-images;android-34;google_atd', 'android-34;google_atd', 'google_atd; rm -rf /']) {
+    const plan = resolvePlan(androidRun({ deviceImage }));
+    assert.equal(plan.ok, false, deviceImage);
+    assert.deepEqual(plan.errors, [
+      'device_image must be a system image\'s tag, such as google_atd or google_apis_playstore, or a whole sdkmanager package, '
+      + `such as system-images;android-35;google_apis;x86_64 (got '${deviceImage.trim()}')`,
+    ]);
+  }
+  // An iOS run takes no image.
+  const ios = resolvePlan(input({ verificationType: 'ios', appUrl: '', appPort: '', appPath: 'build/Textream.app', deviceImage: 'google_apis' }));
+  assert.deepEqual(ios.errors, ['these inputs apply to verification_type android only: device_image']);
+});
+
+test('android: no fix round, whatever the credential, and fixing on is said in the report', () => {
+  const plan = resolvePlan(androidRun({ fix: 'true', anthropicApiKey: 'sk-ant' }));
+  assert.equal(plan.canFix, false);
+  assert.equal(plan.fixUnsupported, true);
+  assert.doesNotMatch(resolvePlan(androidRun({ fix: 'true' })).warnings.join(' '), /no Anthropic credential/);
+  assert.equal(resolvePlan(androidRun({ fix: 'false' })).fixUnsupported, false);
+  const asked = resolvePlan(comment({ verificationType: 'android', appUrl: '', appPort: '', appPath: APK, fix: 'true', commandFix: 'true' }));
+  assert.deepEqual([asked.canFix, asked.fixRefused, asked.fixUnsupported], [false, true, true]);
+});
+
+test('claim: a fork\'s Android run claims with an .apk in app_path, and is refused without one', () => {
+  const plan = resolvePlan(forkRun({ verificationType: 'android', appUrl: '', appPort: '', appStartCommand: '', appPath: APK }));
+  assert.equal(plan.ok, true, plan.errors.join(' '));
+  assert.equal(plan.claim, true);
+  assert.equal(plan.fixUnsupported, false);
+  assert.deepEqual(plan.cliArgs, ['--app', APK, '--pr', '42', '--json']);
+
+  const refused = resolvePlan(forkRun({ verificationType: 'android', appUrl: '', appPort: '', appStartCommand: '', appPath: '', appId: 'ai.ironbee.trialapp' }));
+  assert.equal(refused.claim, false);
+  assert.match(refused.errors.join(' '), /that needs app_path, so the run installs the application it builds$/);
+  assert.doesNotMatch(refused.errors.join(' '), /tunnel|app_start_command/);
+});
+
+test('android: the plan output carries the device target', () => {
+  const { spawnSync } = require('node:child_process');
+  const fsx = require('node:fs');
+  const pathx = require('node:path');
+  const output = pathx.join(fsx.mkdtempSync(pathx.join(require('node:os').tmpdir(), 'plan-')), 'output');
+  const result = spawnSync('node', [pathx.join(__dirname, '..', 'scripts', 'resolve-plan.js')], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH,
+      GITHUB_OUTPUT: output,
+      EVENT_NAME: 'push',
+      COMMIT_SHA: 'b'.repeat(40),
+      INPUT_IRONBEE_API_KEY: 'ib-key',
+      INPUT_VERIFICATION_TYPE: 'android',
+      INPUT_APP_PATH: APK,
+      INPUT_DEVICE_IMAGE: 'google_atd',
+    },
+  });
+  assert.equal(result.status, 0, result.stdout);
+  const written = fsx.readFileSync(output, 'utf8');
+  for (const line of ['mode=platform', 'verification_type=android', 'target_kind=device', 'needs_app=false', 'can_fix=false',
+    'fix_unsupported=true']) {
+    assert.match(written, new RegExp(`^${line}$`, 'm'), line);
+  }
+  assert.match(result.stdout, /^Target: the application built at app\/build\/outputs\/apk\/debug\/app-debug\.apk, on a device of this runner, through a reverse tunnel$/m);
+
+  const bad = spawnSync('node', [pathx.join(__dirname, '..', 'scripts', 'resolve-plan.js')], {
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, EVENT_NAME: 'push', INPUT_IRONBEE_API_KEY: 'ib-key',
+      INPUT_VERIFICATION_TYPE: 'android', INPUT_APP_PATH: APK, INPUT_DEVICE_IMAGE: 'pixel' + ' 9' },
+  });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stdout, /^::error::device_image must be a system image's tag/m);
 });

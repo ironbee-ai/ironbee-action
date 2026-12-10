@@ -16,6 +16,7 @@
 
 const fs = require('fs');
 const { githubHost, GITHUB_COM } = require('./github-host');
+const { systemImageError } = require('./android-emulator');
 
 /**
  * Hostnames and addresses the platform cannot reach.
@@ -234,14 +235,15 @@ function resolveMode({ verificationMode, hasAnthropicCredential, repositoryPriva
 const TYPE_WEB = 'web';
 const TYPE_API = 'api';
 const TYPE_IOS = 'ios';
-const VERIFICATION_TYPES = [TYPE_WEB, TYPE_API, TYPE_IOS];
+const TYPE_ANDROID = 'android';
+const VERIFICATION_TYPES = [TYPE_WEB, TYPE_API, TYPE_IOS, TYPE_ANDROID];
 
 /**
  * The types whose application is installed on a device of this runner rather
  * than reached at an address: built here, started by nothing, verified on the
  * platform only and never fixed.
  */
-const DEVICE_TYPES = [TYPE_IOS];
+const DEVICE_TYPES = [TYPE_IOS, TYPE_ANDROID];
 
 function isDeviceType(type) {
   return DEVICE_TYPES.includes(type);
@@ -355,11 +357,12 @@ const ADDRESS_TARGET_INPUTS = [
   { name: 'app_secret_headers', key: 'secretHeaders', fallback: '' },
 ];
 
-/** The inputs that describe an application on a device, which no other type has. */
+/** The inputs that describe an application on a device, which no other type has, each with the types it applies to. */
 const DEVICE_TARGET_INPUTS = [
-  { name: 'app_path', key: 'appPath', fallback: '' },
-  { name: 'app_id', key: 'appId', fallback: '' },
-  { name: 'device_name', key: 'deviceName', fallback: '' },
+  { name: 'app_path', key: 'appPath', fallback: '', types: DEVICE_TYPES },
+  { name: 'app_id', key: 'appId', fallback: '', types: DEVICE_TYPES },
+  { name: 'device_name', key: 'deviceName', fallback: '', types: DEVICE_TYPES },
+  { name: 'device_image', key: 'deviceImage', fallback: 'google_atd', types: [TYPE_ANDROID] },
 ];
 
 /**
@@ -385,16 +388,30 @@ function resolveDeviceTarget(input, type) {
       + 'or app_id, an application the device already has',
     );
   }
+  // Checked here, before anything is installed, though only a boot reads it.
+  if (type === TYPE_ANDROID) {
+    const imageError = systemImageError(input.deviceImage);
+    if (imageError !== null) {
+      errors.push(imageError);
+    }
+  }
+  errors.push(...deviceInputErrors(input, type));
   return { target: { kind: 'device', appPath, appId }, errors, warnings: [] };
 }
 
-/** The device inputs a type that is not a device's was given, named in one refusal. */
-function deviceInputErrors(input) {
-  const named = DEVICE_TARGET_INPUTS.filter((entry) => chosen(input, entry)).map((entry) => entry.name);
-  if (named.length === 0) {
-    return [];
+/**
+ * The device inputs this type was given and does not take, one refusal for
+ * each set of types they apply to.
+ */
+function deviceInputErrors(input, type) {
+  const refused = new Map();
+  for (const entry of DEVICE_TARGET_INPUTS) {
+    if (!entry.types.includes(type) && chosen(input, entry)) {
+      const types = entry.types.join(' or ');
+      refused.set(types, [...(refused.get(types) || []), entry.name]);
+    }
   }
-  return [`these inputs apply to verification_type ${DEVICE_TYPES.join(' or ')} only: ${named.join(', ')}`];
+  return [...refused].map(([types, names]) => `these inputs apply to verification_type ${types} only: ${names.join(', ')}`);
 }
 
 /**
@@ -843,7 +860,7 @@ function resolvePlan(input) {
       appPort: input.appPort,
     });
   if (!device) {
-    targetErrors.push(...deviceInputErrors(input));
+    targetErrors.push(...deviceInputErrors(input, verificationType));
   }
 
   // A fork's run holds no secret, so the platform verifies it by claim: the
@@ -1094,6 +1111,7 @@ function readInput() {
     appPath: process.env.INPUT_APP_PATH,
     appId: process.env.INPUT_APP_ID,
     deviceName: process.env.INPUT_DEVICE_NAME,
+    deviceImage: process.env.INPUT_DEVICE_IMAGE,
     project: process.env.INPUT_IRONBEE_PROJECT,
     environment: process.env.INPUT_IRONBEE_ENVIRONMENT,
     consoleUrl: process.env.INPUT_IRONBEE_CONSOLE_URL,
