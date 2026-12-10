@@ -19,6 +19,7 @@ const {
   emulatorArgs,
   loadOf,
   isSettled,
+  isEmulator,
   prepare,
   wait,
 } = require('../scripts/android-emulator.js');
@@ -47,24 +48,39 @@ test('devices: adb\'s list is read, its daemon notes and blank lines left out', 
   assert.deepEqual(parseDevices(''), []);
 });
 
-test('choice: the single device online is used, and none online means the action boots one', () => {
+test('choice: the single emulator online is used, and none online means the action boots one', () => {
   assert.deepEqual(chooseDevice(parseDevices(listing('emulator-5554\tdevice')), ''), { error: null, serial: 'emulator-5554', online: true });
   assert.deepEqual(chooseDevice([], ' '), { error: null, serial: '', online: false });
   // One still booting, or one adb may not use, is not online.
   assert.equal(chooseDevice(parseDevices(listing('emulator-5554\toffline', 'R58M\tunauthorized')), '').online, false);
 
   const several = chooseDevice(parseDevices(listing('emulator-5554\tdevice', 'emulator-5556\tdevice')), '');
-  assert.equal(several.error, 'several devices are online (emulator-5554, emulator-5556): name one in device_name');
+  assert.equal(several.error, 'several emulators are online (emulator-5554, emulator-5556): name one in device_name');
   assert.deepEqual(chooseDevice(parseDevices(listing('emulator-5554\tdevice', 'emulator-5556\tdevice')), 'emulator-5556'),
     { error: null, serial: 'emulator-5556', online: true });
 });
 
-// A named device is one online already: only those have a serial before the job.
-test('choice: a named device must be online, and is never booted', () => {
+// The CLI's bridge serves an emulator alone: a phone or an `adb connect`
+// address online beside it is passed over, and one alone means a boot.
+test('choice: only an emulator counts, whatever else is online', () => {
+  const beside = parseDevices(listing('R58M\tdevice', 'emulator-5556\tdevice', '192.168.1.5:5555\tdevice'));
+  assert.deepEqual(chooseDevice(beside, ''), { error: null, serial: 'emulator-5556', online: true });
+  assert.deepEqual(chooseDevice(parseDevices(listing('R58M\tdevice', '192.168.1.5:5555\tdevice')), ''),
+    { error: null, serial: '', online: false });
+  for (const serial of ['R58M', '192.168.1.5:5555', 'Pixel_6', 'emulator-55']) {
+    assert.equal(isEmulator(serial), false, serial);
+    assert.equal(chooseDevice(beside, serial).error, `device_name ${serial} is not an emulator's serial, and only an emulator `
+      + 'is verified on: name one such as emulator-5554, or leave it empty and the action boots an emulator', serial);
+  }
+  assert.equal(isEmulator('emulator-5554'), true);
+});
+
+// A named emulator is one online already: only those have a serial before the job.
+test('choice: a named emulator must be online, and is never booted', () => {
   const missing = chooseDevice(parseDevices(listing('emulator-5554\tdevice')), 'emulator-5560');
-  assert.equal(missing.error, 'adb on this runner lists no device emulator-5560, only emulator-5554 (device). device_name names a '
-    + 'device that is online already, by its serial: leave it empty and the action boots an emulator');
-  assert.match(chooseDevice([], 'Pixel_6').error, /lists no device Pixel_6, only none\./);
+  assert.equal(missing.error, 'adb on this runner lists no device emulator-5560, only emulator-5554 (device). device_name names an '
+    + 'emulator that is online already, by its serial: leave it empty and the action boots an emulator');
+  assert.match(chooseDevice([], 'emulator-5554').error, /lists no device emulator-5554, only none\./);
   assert.equal(chooseDevice(parseDevices(listing('emulator-5554\toffline')), 'emulator-5554').error,
     'the device emulator-5554 is offline, not online: start it before the action and wait until adb lists it as a device');
 });
@@ -266,20 +282,20 @@ test('prepare: on a hosted runner with no device, the trial\'s sequence, and the
   assert.match(result.printed, /^Booting emulator-5554 on system-images;android-34;google_atd;x86_64, with 2 cores and 3072 MB; the build runs meanwhile$/m);
 });
 
-test('prepare: a device online is used as it is, and nothing is installed, made or changed', () => {
+test('prepare: an emulator online is used as it is, and nothing is installed, made or changed', () => {
   const sys = fakeSystem({ answers: { 'adb devices': { stdout: listing('emulator-5554\tdevice') } }, kvmOpen: false, unwritable: [SDK] });
   const result = captured(() => prepare({ ...HOSTED, DEVICE_IMAGE: 'not checked here' }, sys));
   assert.equal(result.ok, true, result.printed);
   assert.deepEqual(sys.calls, ['adb devices']);
   assert.deepEqual(sys.started, []);
   assert.equal(result.outputs, `serial=emulator-5554\nbooted=false\nadb_dir=${SDK}/platform-tools\nlog=\n`);
-  assert.match(result.printed, /^The device emulator-5554 is online already: the action boots none and changes nothing on it$/m);
+  assert.match(result.printed, /^The emulator emulator-5554 is online already: the action boots none and changes nothing on it$/m);
 
   // Without an SDK, the adb on PATH, which the CLI finds there too.
-  const bare = fakeSystem({ answers: { 'adb devices': { stdout: listing('R58M\tdevice') } } });
-  const named = captured(() => prepare({ DEVICE_NAME: 'R58M', HOME: '/home/me' }, bare));
+  const bare = fakeSystem({ answers: { 'adb devices': { stdout: listing('R58M\tdevice', 'emulator-5556\tdevice', 'emulator-5554\tdevice') } } });
+  const named = captured(() => prepare({ DEVICE_NAME: 'emulator-5556', HOME: '/home/me' }, bare));
   assert.equal(named.ok, true, named.printed);
-  assert.equal(named.outputs, 'serial=R58M\nbooted=false\nadb_dir=\nlog=\n');
+  assert.equal(named.outputs, 'serial=emulator-5556\nbooted=false\nadb_dir=\nlog=\n');
 });
 
 test('prepare: what is there already is not done again, and a self-hosted runner keeps its disk', () => {
@@ -294,7 +310,7 @@ test('prepare: what is there already is not done again, and a self-hosted runner
   assert.equal(sys.started[0].env.ANDROID_AVD_HOME, '/data/avd');
   // The offline one holds 5554, so this one is on the next port.
   assert.match(result.outputs, /^serial=emulator-5556$/m);
-  assert.match(result.printed, /^adb lists emulator-5554 \(offline\), none online: the action boots an emulator of its own$/m);
+  assert.match(result.printed, /^adb lists emulator-5554 \(offline\), no emulator online among them: the action boots one of its own$/m);
   assert.match(result.printed, /^The emulator and system-images;android-34;google_atd;x86_64 are installed already$/m);
 });
 
@@ -320,11 +336,13 @@ test('prepare: each refusal is named before anything is installed, and writes no
     [{ answers: { 'adb devices': { status: 127, stderr: 'adb: command not found' } } }, HOSTED,
       /^::error::adb devices failed: adb: command not found\. An android verification needs adb on the runner/m],
     [{ answers: { 'adb devices': { stdout: listing('emulator-5554\tdevice', 'emulator-5556\tdevice') } } }, HOSTED,
-      /^::error::several devices are online/m],
+      /^::error::several emulators are online/m],
+    [{ answers: { 'adb devices': { stdout: listing('R58M\tdevice') } } }, { ...HOSTED, DEVICE_NAME: 'R58M' },
+      /^::error::device_name R58M is not an emulator's serial/m],
     [{ answers: { 'adb devices': { stdout: listing() } }, platform: 'darwin' }, HOSTED,
-      /^::error::no Android device is online, and the action boots an emulator on a Linux runner only/m],
+      /^::error::no Android emulator is online, and the action boots one on a Linux runner only/m],
     [{ answers: { 'adb devices': { stdout: listing() } } }, { ...HOSTED, ANDROID_HOME: '' },
-      /^::error::no Android device is online, and this runner has no Android SDK to boot an emulator with/m],
+      /^::error::no Android emulator is online, and this runner has no Android SDK to boot one with/m],
     [{ answers: { 'adb devices': { stdout: listing() } } }, { ...HOSTED, RUNNER_ARCH: 'ARM' },
       /^::error::the image tag google_atd has no ABI for this runner's architecture \(ARM\)/m],
   ];
@@ -355,6 +373,35 @@ test('prepare: a runner without KVM, or one whose sudo refuses, is named', () =>
   const kept = captured(() => prepare(HOSTED, rm));
   assert.equal(kept.ok, true, kept.printed);
   assert.match(kept.printed, /^::warning::could not remove \/opt\/ghc for room: rm: cannot remove$/m);
+});
+
+// A self-hosted runner is its owner's and outlives the job: no udev rule and
+// no change of ownership there, only what is missing, named.
+test('prepare: a self-hosted runner\'s system is never changed, and what it lacks is named', () => {
+  const SELF = { ...HOSTED, RUNNER_ENVIRONMENT: 'self-hosted' };
+  const closed = fakeSystem({ answers: { 'adb devices': { stdout: listing() } }, kvmOpen: false });
+  const kvm = captured(() => prepare(SELF, closed));
+  assert.equal(kvm.ok, false);
+  assert.match(kvm.printed, /^::error::this runner's user cannot open \/dev\/kvm, which the Android emulator needs, and the action changes no system setting on a self-hosted runner: give the user access to \/dev\/kvm, or start an emulator before the action$/m);
+  assert.deepEqual(closed.calls, ['adb devices']);
+
+  const locked = fakeSystem({ answers: { 'adb devices': { stdout: listing() } }, unwritable: [SDK] });
+  const sdk = captured(() => prepare(SELF, locked));
+  assert.equal(sdk.ok, false);
+  assert.match(sdk.printed, /^::error::this runner's user cannot write into the Android SDK at \/usr\/local\/lib\/android\/sdk, where sdkmanager installs the emulator and system-images;android-34;google_atd;x86_64, and the action changes no ownership on a self-hosted runner/m);
+  assert.deepEqual(locked.calls, ['adb devices']);
+  assert.equal(sdk.outputs, '');
+
+  // With both installed the SDK is not written, so its owner does not matter.
+  const ready = fakeSystem({
+    answers: { 'adb devices': { stdout: listing() } },
+    unwritable: [SDK],
+    files: [`${SDK}/emulator/emulator`, `${SDK}/system-images/android-34/google_atd/x86_64`],
+  });
+  const kept = captured(() => prepare(SELF, ready));
+  assert.equal(kept.ok, true, kept.printed);
+  assert.ok(ready.calls.every((call) => !call.startsWith('sudo')), ready.calls.join(' | '));
+  assert.match(kept.outputs, /^booted=true$/m);
 });
 
 // ─── The wait ────────────────────────────────────────────────────────────────

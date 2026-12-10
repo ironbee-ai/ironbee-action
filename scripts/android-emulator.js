@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 
-// The Android device an `android` run verifies on: one already online, or an
-// emulator this action makes and starts before the build and waits for after
-// it, so the build runs while the emulator boots.
+// The Android emulator an `android` run verifies on: one already online, or
+// one this action makes and starts before the build and waits for after it,
+// so the build runs while the emulator boots. On a GitHub-hosted runner it
+// changes what the emulator needs of the system, and on a self-hosted one it
+// changes nothing and names what is missing.
 //
 // Which device, which image and the emulator's flags are pure functions of
 // what `adb devices` answers and of the runner, so the test file asks them
 // without an SDK. The entry points at the bottom run the commands through a
 // system the tests replace, and write the step's outputs.
 //
-//   node android-emulator.js prepare   use the device online, or install, create and start an emulator
+//   node android-emulator.js prepare   use the emulator online, or install, create and start one
 //   node android-emulator.js wait      wait until it has booted, and settled when this action started it
 
 'use strict';
@@ -31,6 +33,9 @@ const LAST_PORT = 5584;
 // The guest's one-minute load under which its own processes answer in time.
 const SETTLED_LOAD = 3;
 const ONLINE = 'device';
+// An emulator's serial, the only kind the CLI's bridge serves: not a phone,
+// and not an `adb connect` address.
+const EMULATOR_SERIAL = /^emulator-\d{4,5}$/;
 
 /** The ABI of the image a tag names, by the runner's architecture. */
 const ABIS = { X64: 'x86_64', ARM64: 'arm64-v8a' };
@@ -84,23 +89,36 @@ function parseDevices(text) {
   return devices;
 }
 
+function isEmulator(serial) {
+  return EMULATOR_SERIAL.test(serial);
+}
+
 /**
- * The device to verify on: the one `device_name` names by its serial, else the
- * single one online. None online means this action boots an emulator. A named
- * device is never booted here, since only a device already online has a serial.
+ * The emulator to verify on: the one `device_name` names by its serial, else
+ * the single one online. No emulator online means this action boots one,
+ * whatever else is online. A named one is never booted here, since only an
+ * emulator already online has a serial.
  *
  * @returns {{ error: string|null, serial: string, online: boolean }}
  */
 function chooseDevice(devices, deviceName) {
   const wanted = String(deviceName == null ? '' : deviceName).trim();
   if (wanted !== '') {
+    if (!isEmulator(wanted)) {
+      return {
+        error: `device_name ${wanted} is not an emulator's serial, and only an emulator is verified on: name one `
+          + 'such as emulator-5554, or leave it empty and the action boots an emulator',
+        serial: '',
+        online: false,
+      };
+    }
     const named = devices.find((device) => device.serial === wanted);
     if (!named) {
       const listing = devices.length === 0
         ? 'none'
         : devices.map((device) => `${device.serial} (${device.state})`).join(', ');
       return {
-        error: `adb on this runner lists no device ${wanted}, only ${listing}. device_name names a device that is `
+        error: `adb on this runner lists no device ${wanted}, only ${listing}. device_name names an emulator that is `
           + 'online already, by its serial: leave it empty and the action boots an emulator',
         serial: '',
         online: false,
@@ -116,10 +134,10 @@ function chooseDevice(devices, deviceName) {
     }
     return { error: null, serial: wanted, online: true };
   }
-  const online = devices.filter((device) => device.state === ONLINE);
+  const online = devices.filter((device) => device.state === ONLINE && isEmulator(device.serial));
   if (online.length > 1) {
     return {
-      error: `several devices are online (${online.map((device) => device.serial).join(', ')}): name one in device_name`,
+      error: `several emulators are online (${online.map((device) => device.serial).join(', ')}): name one in device_name`,
       serial: '',
       online: false,
     };
@@ -196,7 +214,7 @@ function packageDir(sdk, pkg) {
 
 /** The paths to remove for room, on a GitHub-hosted runner only: a self-hosted one is its owner's. */
 function freeablePaths(env, exists) {
-  if (env.RUNNER_ENVIRONMENT !== 'github-hosted') {
+  if (!githubHosted(env)) {
     return [];
   }
   return FREEABLE.filter((candidate) => exists(candidate));
@@ -286,14 +304,23 @@ function printLogTail(sys, logFile) {
   }
 }
 
+/** Whether the runner is GitHub's, thrown away after the job: the only one whose system the action changes. */
+function githubHosted(env) {
+  return env.RUNNER_ENVIRONMENT === 'github-hosted';
+}
+
 /** Lets the runner's user open /dev/kvm, by udev's rule, when it cannot yet. */
-function ensureKvm(sys) {
+function ensureKvm(env, sys) {
   if (!sys.exists(KVM)) {
     return fail('this runner has no /dev/kvm, and the Android emulator needs it: run on a Linux runner with KVM, '
-      + 'or start a device before the action');
+      + 'or start an emulator before the action');
   }
   if (sys.accessible(KVM)) {
     return true;
+  }
+  if (!githubHosted(env)) {
+    return fail('this runner\'s user cannot open /dev/kvm, which the Android emulator needs, and the action changes no '
+      + 'system setting on a self-hosted runner: give the user access to /dev/kvm, or start an emulator before the action');
   }
   const steps = [
     [['tee', KVM_RULE_FILE], KVM_RULE],
@@ -311,10 +338,15 @@ function ensureKvm(sys) {
 }
 
 /** Takes the SDK's folder for the runner's user when sdkmanager could not write into it. */
-function takeSdk(sdk, user, sys) {
+function takeSdk(sdk, image, env, user, sys) {
   const folders = [sdk, ...['licenses', 'emulator', 'system-images'].map((name) => path.join(sdk, name)).filter(sys.exists)];
   if (folders.every((folder) => sys.writable(folder))) {
     return true;
+  }
+  if (!githubHosted(env)) {
+    return fail(`this runner's user cannot write into the Android SDK at ${sdk}, where sdkmanager installs the emulator `
+      + `and ${image}, and the action changes no ownership on a self-hosted runner: make the SDK writable for the user, `
+      + 'install the two there, or start an emulator before the action');
   }
   const result = sys.run('sudo', ['-n', 'chown', '-R', user, sdk], { timeoutMs: SUDO_TIMEOUT_MS });
   if (result.status !== 0) {
@@ -339,13 +371,12 @@ function freeDisk(env, home, sys) {
   console.log(`Removed ${paths.join(', ')} for room: ${gigabytes(before)} free before, ${gigabytes(sys.freeBytes(home))} after`);
 }
 
-/** The emulator and the image, unless both are there, with a broken download tried again. */
+function isInstalled(sdk, image, sys) {
+  return sys.exists(path.join(sdk, 'emulator', 'emulator')) && sys.exists(packageDir(sdk, image));
+}
+
+/** The emulator and the image, with a broken download tried again. */
 function install(sdk, image, toolEnv, sys) {
-  const emulator = path.join(sdk, 'emulator', 'emulator');
-  if (sys.exists(emulator) && sys.exists(packageDir(sdk, image))) {
-    console.log(`The emulator and ${image} are installed already`);
-    return true;
-  }
   const sdkmanager = path.join(sdk, 'cmdline-tools', 'latest', 'bin', 'sdkmanager');
   if (!sys.exists(sdkmanager)) {
     return fail(`the Android SDK at ${sdk} has no cmdline-tools/latest, whose sdkmanager installs the emulator`);
@@ -384,7 +415,7 @@ function createAvd(sdk, image, avdHome, toolEnv, sys) {
 }
 
 /**
- * Uses the device online, or prepares an emulator and starts it: KVM for the
+ * Uses the emulator online, or prepares one and starts it: KVM for the
  * runner's user, the SDK's folder, room on the disk, the emulator and the
  * image, the device, and its start, which returns at once so the build runs
  * while it boots. Returns false after printing the error.
@@ -404,17 +435,17 @@ function prepare(env, sys) {
     return fail(choice.error);
   }
   if (choice.online) {
-    console.log(`The device ${choice.serial} is online already: the action boots none and changes nothing on it`);
+    console.log(`The emulator ${choice.serial} is online already: the action boots none and changes nothing on it`);
     writeOutputs({ serial: choice.serial, booted: 'false', adb_dir: adbDir, log: '' });
     return true;
   }
 
   if (sys.platform !== 'linux') {
-    return fail('no Android device is online, and the action boots an emulator on a Linux runner only: '
+    return fail('no Android emulator is online, and the action boots one on a Linux runner only: '
       + 'start one before the action, or run on a Linux runner');
   }
   if (sdk === '') {
-    return fail('no Android device is online, and this runner has no Android SDK to boot an emulator with: '
+    return fail('no Android emulator is online, and this runner has no Android SDK to boot one with: '
       + 'ANDROID_HOME is not set');
   }
   const image = systemImagePackage(env.DEVICE_IMAGE, runnerArch(env, sys.arch));
@@ -426,8 +457,8 @@ function prepare(env, sys) {
     return fail(`every emulator port from ${String(FIRST_PORT)} to ${String(LAST_PORT)} is held by a listed device`);
   }
   if (devices.length > 0) {
-    console.log(`adb lists ${devices.map((device) => `${device.serial} (${device.state})`).join(', ')}, none online: `
-      + 'the action boots an emulator of its own');
+    console.log(`adb lists ${devices.map((device) => `${device.serial} (${device.state})`).join(', ')}, no emulator `
+      + 'online among them: the action boots one of its own');
   }
 
   const home = String(env.HOME || os.homedir());
@@ -435,12 +466,19 @@ function prepare(env, sys) {
   // too: a device made elsewhere is one the emulator's boot hangs on.
   const avdHome = String(env.ANDROID_AVD_HOME || '').trim() || path.join(home, '.android', 'avd');
   const toolEnv = { ...env, ANDROID_AVD_HOME: avdHome };
-  if (!ensureKvm(sys) || !takeSdk(sdk, String(env.USER || sys.user()), sys)) {
+  // The SDK is written only to install, so one that has both needs no write.
+  const installed = isInstalled(sdk, image.package, sys);
+  if (!ensureKvm(env, sys) || (!installed && !takeSdk(sdk, image.package, env, String(env.USER || sys.user()), sys))) {
     return false;
   }
   sys.mkdir(avdHome);
   freeDisk(env, home, sys);
-  if (!install(sdk, image.package, toolEnv, sys) || !createAvd(sdk, image.package, avdHome, toolEnv, sys)) {
+  if (installed) {
+    console.log(`The emulator and ${image.package} are installed already`);
+  } else if (!install(sdk, image.package, toolEnv, sys)) {
+    return false;
+  }
+  if (!createAvd(sdk, image.package, avdHome, toolEnv, sys)) {
     return false;
   }
 
@@ -617,6 +655,7 @@ function main(argv, env, sys) {
 }
 
 module.exports = {
+  isEmulator,
   parseDevices,
   chooseDevice,
   emulatorPort,
