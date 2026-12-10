@@ -1497,7 +1497,7 @@ test('type: an unknown value is refused, naming the input and the values it take
   for (const value of ['graphql', 'browser', 'web,api']) {
     const plan = resolvePlan(input({ verificationType: value }));
     assert.equal(plan.ok, false, value);
-    assert.ok(plan.errors.includes(`verification_type must be one of web, api (got '${value}')`), plan.errors.join(' | '));
+    assert.ok(plan.errors.includes(`verification_type must be one of web, api, ios (got '${value}')`), plan.errors.join(' | '));
   }
 });
 
@@ -1575,5 +1575,228 @@ test('type: the plan output carries it', () => {
   assert.match(api.result.stdout, /^Verifying an API, by calling it$/m);
   const refused = run({ INPUT_VERIFICATION_TYPE: 'soap' });
   assert.equal(refused.result.status, 1);
-  assert.match(refused.result.stdout, /^::error::verification_type must be one of web, api \(got 'soap'\)$/m);
+  assert.match(refused.result.stdout, /^::error::verification_type must be one of web, api, ios \(got 'soap'\)$/m);
+});
+
+// ─── An iOS application ──────────────────────────────────────────────────────
+//
+// Built on the runner, installed on a simulator by the CLI, and verified on the
+// platform alone: nothing is started, and no fix round follows.
+
+/** A run that verifies an iOS application built at app_path. */
+function iosRun(overrides) {
+  return input({ verificationType: 'ios', appUrl: '', appPort: '', appPath: 'build/Textream.app', ...overrides });
+}
+
+test('ios: a platform run of the built application, its id when given, bound as any run is', () => {
+  const plan = resolvePlan(iosRun());
+  assert.equal(plan.ok, true, plan.errors.join(' '));
+  assert.equal(plan.mode, 'platform');
+  assert.equal(plan.verificationType, 'ios');
+  assert.deepEqual(plan.target, { kind: 'device', appPath: 'build/Textream.app', appId: '' });
+  assert.equal(plan.needsApp, false);
+  assert.equal(plan.claim, false);
+  assert.deepEqual(plan.cliArgs, ['--app', 'build/Textream.app', '--pr', '42', '--json']);
+
+  const full = resolvePlan(iosRun({
+    appId: ' com.example.textream ',
+    project: 'textream',
+    environment: 'staging',
+    jobTimeoutMinutes: '20',
+  }));
+  assert.deepEqual(full.cliArgs, [
+    '--app', 'build/Textream.app', '--app-id', 'com.example.textream',
+    '--project', 'textream', '--environment', 'staging', '--timeout', '1200', '--pr', '42', '--json',
+  ]);
+  assert.deepEqual(resolvePlan(iosRun({ bindRepository: 'false' })).cliArgs, ['--app', 'build/Textream.app', '--no-repo', '--json']);
+});
+
+// GITHUB_ACTION_INTEGRATION's auto sends a private repository with a credential
+// to the runner, which has no engine for a device.
+test('ios: auto is the platform whatever the repository, the host and the credential', () => {
+  for (const repositoryPrivate of ['true', 'false', '']) {
+    for (const anthropicApiKey of ['', 'sk-ant']) {
+      const plan = resolvePlan(iosRun({ repositoryPrivate, anthropicApiKey }));
+      assert.equal(plan.ok, true, plan.errors.join(' '));
+      assert.equal(plan.mode, 'platform', `${repositoryPrivate}/${anthropicApiKey}`);
+      assert.equal(plan.modeReason, 'auto: verification_type ios runs on the IronBee platform only');
+    }
+  }
+  assert.equal(resolvePlan(iosRun({ serverUrl: 'https://github.acme.com', anthropicApiKey: 'sk-ant' })).mode, 'platform');
+  const explicit = resolvePlan(iosRun({ verificationMode: 'platform' }));
+  assert.equal(explicit.mode, 'platform');
+  assert.equal(explicit.modeReason, 'verification_mode: platform');
+});
+
+test('ios: verification_mode local is refused, saying why', () => {
+  const plan = resolvePlan(iosRun({ verificationMode: 'local', anthropicApiKey: 'sk-ant' }));
+  assert.equal(plan.ok, false);
+  assert.equal(plan.mode, null);
+  assert.deepEqual(plan.errors, ['verification_type ios runs on the IronBee platform only, so verification_mode local is refused: set auto or platform']);
+  assert.deepEqual(plan.cliArgs, []);
+  // An unknown mode is still named as one.
+  assert.match(resolvePlan(iosRun({ verificationMode: 'remote' })).errors.join(' '), /verification_mode must be one of auto, local, platform \(got 'remote'\)/);
+});
+
+// The CLI's own rule: the application to install, or the id of one installed.
+test('ios: app_path or app_id is needed, and app_id alone installs nothing', () => {
+  const idOnly = resolvePlan(iosRun({ appPath: '', appId: 'com.example.textream' }));
+  assert.equal(idOnly.ok, true, idOnly.errors.join(' '));
+  assert.deepEqual(idOnly.cliArgs, ['--app-id', 'com.example.textream', '--pr', '42', '--json']);
+
+  const neither = resolvePlan(iosRun({ appPath: ' ', appId: '' }));
+  assert.equal(neither.ok, false);
+  assert.deepEqual(neither.errors, [
+    'verification_type ios needs app_path, the application app_build_command builds, or app_id, an application the device already has',
+  ]);
+});
+
+// A workflow written for another type: refused by name rather than ignored,
+// since nothing would start the application or send the headers.
+test('ios: the inputs of a web application or an API are refused, each by name', () => {
+  const plan = resolvePlan(iosRun({
+    appUrl: 'http://localhost:3000',
+    appPort: '3000',
+    appStartCommand: 'npm start',
+    appRestartCommand: 'npm restart',
+    appLogsCommand: 'cat app.log',
+    appWaitSeconds: '90',
+    headers: 'X-E2E: 1',
+    secretHeaders: 'X-Bypass: s3cret',
+  }));
+  assert.equal(plan.ok, false);
+  assert.deepEqual(plan.errors, [
+    'verification_type ios installs the built application on a device of this runner and starts nothing, so it takes none '
+    + 'of the inputs of a web application or an API: app_url, app_port, app_start_command, app_restart_command, '
+    + 'app_logs_command, app_wait_seconds, app_headers, app_secret_headers',
+  ]);
+  assert.deepEqual(resolvePlan(iosRun({ appStartCommand: ' ' })).errors, []);
+});
+
+test('type: a web application or an API refuses the device inputs, by name', () => {
+  const plan = resolvePlan(input({ appPath: 'build/Textream.app', deviceName: 'iPhone 17' }));
+  assert.equal(plan.ok, false);
+  assert.deepEqual(plan.errors, ['these inputs apply to verification_type ios only: app_path, device_name']);
+  assert.equal(resolvePlan(input({ verificationType: 'api', appId: 'com.example.textream' })).ok, false);
+  assert.equal(resolvePlan(input({ appPath: '', appId: '', deviceName: '' })).ok, true);
+});
+
+// The verification after a fix would need the application built and installed
+// again, so none is planned, whatever the credential, and the report says so
+// wherever fixing is on.
+test('ios: no fix round, whatever the credential, and fixing on is said in the report', () => {
+  const withCredential = resolvePlan(iosRun({ fix: 'true', anthropicApiKey: 'sk-ant' }));
+  assert.equal(withCredential.ok, true, withCredential.errors.join(' '));
+  assert.equal(withCredential.canFix, false);
+  assert.equal(withCredential.fixUnsupported, true);
+  assert.equal(withCredential.fixRefused, false);
+  assert.equal(withCredential.timeoutFloorMinutes, timeoutFloorMinutes({ jobTimeoutMinutes: '', verifications: 1 }));
+
+  // No credential would make it fix, so the missing one is not named.
+  const without = resolvePlan(iosRun({ fix: 'true' }));
+  assert.equal(without.canFix, false);
+  assert.equal(without.fixUnsupported, true);
+  assert.doesNotMatch(without.warnings.join(' '), /no Anthropic credential/);
+
+  assert.equal(resolvePlan(iosRun({ fix: 'false', anthropicApiKey: 'sk-ant' })).fixUnsupported, false);
+  // A web application with the same settings fixes, as before.
+  assert.equal(resolvePlan(input({ fix: 'true', anthropicApiKey: 'sk-ant' })).canFix, true);
+  assert.equal(resolvePlan(input({ fix: 'true', anthropicApiKey: 'sk-ant' })).fixUnsupported, false);
+});
+
+// A comment's --fix on an iOS run is answered with the type's reason; one the
+// repository's setting refuses keeps the setting's.
+test('ios: a comment\'s --fix is not applied, and the reason is the type\'s while fixing is on', () => {
+  const asked = resolvePlan(comment({ verificationType: 'ios', appUrl: '', appPort: '', appPath: 'build/Textream.app', fix: 'true', commandFix: 'true' }));
+  assert.equal(asked.ok, true, asked.errors.join(' '));
+  assert.deepEqual([asked.canFix, asked.fixRefused, asked.fixUnsupported], [false, true, true]);
+
+  const ceiling = resolvePlan(comment({ verificationType: 'ios', appUrl: '', appPort: '', appPath: 'build/Textream.app', fix: 'false', commandFix: 'true' }));
+  assert.deepEqual([ceiling.canFix, ceiling.fixRefused, ceiling.fixUnsupported], [false, true, false]);
+
+  const notAsked = resolvePlan(comment({ verificationType: 'ios', appUrl: '', appPort: '', appPath: 'build/Textream.app', fix: 'true', commandFix: '' }));
+  assert.deepEqual([notAsked.canFix, notAsked.fixRefused, notAsked.fixUnsupported], [false, false, false]);
+});
+
+/** A fork's `pull_request` run of an iOS application that claims. */
+function forkIosRun(overrides) {
+  return forkRun({ verificationType: 'ios', appUrl: '', appPort: '', appStartCommand: '', appPath: 'build/Textream.app', ...overrides });
+}
+
+// The claim's condition for a device: its own build installed, where a web
+// application's is a tunnel and a start command.
+test('claim: a fork\'s iOS run claims with app_path, and nothing of a tunnel is asked for', () => {
+  const plan = resolvePlan(forkIosRun({ anthropicApiKey: 'sk-ant', repositoryPrivate: 'true' }));
+  assert.equal(plan.ok, true, plan.errors.join(' '));
+  assert.equal(plan.claim, true);
+  assert.equal(plan.mode, 'platform');
+  assert.equal(plan.needsApp, false);
+  assert.equal(plan.canFix, false);
+  // The claim's own warning names the fix setting; the report adds nothing.
+  assert.equal(plan.fixUnsupported, false);
+  assert.deepEqual(plan.cliArgs, ['--app', 'build/Textream.app', '--pr', '42', '--json']);
+
+  const full = resolvePlan(forkIosRun({ appId: 'com.example.textream', jobTimeoutMinutes: '45', project: 'textream' }));
+  assert.equal(full.claim, true);
+  assert.deepEqual(full.cliArgs, ['--app', 'build/Textream.app', '--app-id', 'com.example.textream', '--timeout', '2700', '--pr', '42', '--json']);
+});
+
+test('claim: a fork\'s iOS run without app_path is refused, naming it and nothing of a tunnel', () => {
+  const plan = resolvePlan(forkIosRun({ appPath: '', appId: 'com.example.textream' }));
+  assert.equal(plan.claim, false);
+  assert.equal(plan.ok, false);
+  const text = plan.errors.join(' ');
+  assert.match(text, /this is a pull request from a fork, which is verified only by a claim .*that needs app_path, so the run installs the application it builds$/);
+  assert.doesNotMatch(text, /tunnel|app_start_command/);
+
+  const cases = [
+    [{ eventName: 'push' }, /the pull_request event \(this run is push\)/],
+    [{ ironbeeApiKey: 'ib-key' }, /no ironbee_api_key in the run/],
+    [{ serverUrl: 'https://acme.ghe.com' }, /a run on github\.com \(this one is on acme\.ghe\.com\)/],
+    [{ verificationMode: 'local' }, /verification_mode auto or platform \(it is local\)/],
+  ];
+  for (const [overrides, need] of cases) {
+    const refused = resolvePlan(forkIosRun(overrides));
+    assert.equal(refused.claim, false, JSON.stringify(overrides));
+    assert.match(refused.errors.join(' '), need, JSON.stringify(overrides));
+  }
+});
+
+// The pull request's own run would claim, so a fork's comment run points to it.
+test('claim: a fork\'s comment run of an iOS application points to the pull request\'s own run', () => {
+  const plan = resolvePlan(comment({ verificationType: 'ios', appUrl: '', appPort: '', appPath: 'build/Textream.app', isFork: 'true', ironbeeApiKey: '' }));
+  assert.equal(plan.claim, false);
+  assert.match(plan.errors.join(' '), /re-run that run instead/);
+});
+
+test('ios: the plan output carries the device target and the fix line', () => {
+  const { spawnSync } = require('node:child_process');
+  const fsx = require('node:fs');
+  const pathx = require('node:path');
+  const output = pathx.join(fsx.mkdtempSync(pathx.join(require('node:os').tmpdir(), 'plan-')), 'output');
+  const result = spawnSync('node', [pathx.join(__dirname, '..', 'scripts', 'resolve-plan.js')], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH,
+      GITHUB_OUTPUT: output,
+      EVENT_NAME: 'pull_request',
+      PR_NUMBER: '7',
+      INPUT_IRONBEE_API_KEY: 'ib-key',
+      INPUT_ANTHROPIC_API_KEY: 'sk-ant',
+      INPUT_VERIFICATION_TYPE: 'ios',
+      INPUT_APP_PATH: 'build/Textream.app',
+      INPUT_DEVICE_NAME: 'iPhone 17 Pro',
+      REPOSITORY_PRIVATE: 'true',
+    },
+  });
+  assert.equal(result.status, 0, result.stdout);
+  const written = fsx.readFileSync(output, 'utf8');
+  for (const line of ['mode=platform', 'verification_type=ios', 'target_kind=device', 'target_port=', 'needs_app=false',
+    'claim=false', 'can_fix=false', 'fix_unsupported=true']) {
+    assert.match(written, new RegExp(`^${line}$`, 'm'), line);
+  }
+  assert.match(written, /^cli_args<<IRONBEE_EOF\n--app\nbuild\/Textream\.app\n--pr\n7\n--json\nIRONBEE_EOF$/m);
+  assert.match(result.stdout, /^IronBee verification mode: platform — auto: verification_type ios runs on the IronBee platform only$/m);
+  assert.match(result.stdout, /^Target: the application built at build\/Textream\.app, on a device of this runner, through a reverse tunnel$/m);
+  assert.match(result.stdout, /^No fix round for verification_type ios: the run reports, and fixes nothing$/m);
 });

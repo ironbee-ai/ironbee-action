@@ -174,18 +174,36 @@ const MODE_PLATFORM = 'platform';
  * there only through the App registered for its host, so it counts as private
  * whatever its visibility. A missing `host` is github.com.
  */
-function resolveMode({ verificationMode, hasAnthropicCredential, repositoryPrivate, host }) {
+function resolveMode({ verificationMode, hasAnthropicCredential, repositoryPrivate, host, deviceType }) {
   const requested = String(verificationMode || MODE_AUTO).trim().toLowerCase();
 
-  if (requested === MODE_LOCAL || requested === MODE_PLATFORM) {
-    return { mode: requested, reason: `verification_mode: ${requested}` };
-  }
-  if (requested !== MODE_AUTO) {
+  if (requested !== MODE_AUTO && requested !== MODE_LOCAL && requested !== MODE_PLATFORM) {
     return {
       mode: null,
       reason: null,
       error: `verification_mode must be one of auto, local, platform (got '${requested}')`,
     };
+  }
+  // A device type has no local engine: the runner's agent would need the
+  // device tools and a fix round this action does not have for it.
+  if (present(deviceType)) {
+    if (requested === MODE_LOCAL) {
+      return {
+        mode: null,
+        reason: null,
+        error: `verification_type ${deviceType} runs on the IronBee platform only, so verification_mode local `
+          + 'is refused: set auto or platform',
+      };
+    }
+    return {
+      mode: MODE_PLATFORM,
+      reason: requested === MODE_PLATFORM
+        ? 'verification_mode: platform'
+        : `auto: verification_type ${deviceType} runs on the IronBee platform only`,
+    };
+  }
+  if (requested === MODE_LOCAL || requested === MODE_PLATFORM) {
+    return { mode: requested, reason: `verification_mode: ${requested}` };
   }
   const offGithubCom = present(host) && String(host).trim().toLowerCase() !== GITHUB_COM;
   if (!repositoryPrivate && !offGithubCom) {
@@ -215,12 +233,24 @@ function resolveMode({ verificationMode, hasAnthropicCredential, repositoryPriva
 
 const TYPE_WEB = 'web';
 const TYPE_API = 'api';
-const VERIFICATION_TYPES = [TYPE_WEB, TYPE_API];
+const TYPE_IOS = 'ios';
+const VERIFICATION_TYPES = [TYPE_WEB, TYPE_API, TYPE_IOS];
 
 /**
- * A web application, verified in a browser, or an API, verified by calling
- * it. The value is the CLI's own target word, so the platform runs the harness
- * for it. Empty is the declared default.
+ * The types whose application is installed on a device of this runner rather
+ * than reached at an address: built here, started by nothing, verified on the
+ * platform only and never fixed.
+ */
+const DEVICE_TYPES = [TYPE_IOS];
+
+function isDeviceType(type) {
+  return DEVICE_TYPES.includes(type);
+}
+
+/**
+ * A web application, verified in a browser, an API, verified by calling it, or
+ * an application on a device. The value is the CLI's own target word, so the
+ * platform runs the harness for it. Empty is the declared default.
  */
 function resolveVerificationType(value) {
   const requested = String(value == null ? '' : value).trim().toLowerCase();
@@ -311,6 +341,86 @@ function resolveTarget({ appUrl, appStartCommand, appPort }) {
     + 'to start the application on this runner and verify it through a tunnel',
   );
   return { target: null, errors, warnings };
+}
+
+/** The inputs that describe an application reached at an address, which a device type does not have. */
+const ADDRESS_TARGET_INPUTS = [
+  { name: 'app_url', key: 'appUrl', fallback: '' },
+  { name: 'app_port', key: 'appPort', fallback: '' },
+  { name: 'app_start_command', key: 'appStartCommand', fallback: '' },
+  { name: 'app_restart_command', key: 'appRestartCommand', fallback: '' },
+  { name: 'app_logs_command', key: 'appLogsCommand', fallback: '' },
+  { name: 'app_wait_seconds', key: 'appWaitSeconds', fallback: '' },
+  { name: 'app_headers', key: 'headers', fallback: '' },
+  { name: 'app_secret_headers', key: 'secretHeaders', fallback: '' },
+];
+
+/** The inputs that describe an application on a device, which no other type has. */
+const DEVICE_TARGET_INPUTS = [
+  { name: 'app_path', key: 'appPath', fallback: '' },
+  { name: 'app_id', key: 'appId', fallback: '' },
+  { name: 'device_name', key: 'deviceName', fallback: '' },
+];
+
+/**
+ * A device type's target: the application `app_path` names, which the CLI
+ * installs on the device, or the one `app_id` names, already on it. Nothing
+ * is started, so an input that describes an address is refused rather than
+ * ignored: a workflow carrying one was written for another type.
+ */
+function resolveDeviceTarget(input, type) {
+  const errors = [];
+  const named = ADDRESS_TARGET_INPUTS.filter((entry) => chosen(input, entry)).map((entry) => entry.name);
+  if (named.length > 0) {
+    errors.push(
+      `verification_type ${type} installs the built application on a device of this runner and starts nothing, `
+      + `so it takes none of the inputs of a web application or an API: ${named.join(', ')}`,
+    );
+  }
+  const appPath = present(input.appPath) ? String(input.appPath).trim() : '';
+  const appId = present(input.appId) ? String(input.appId).trim() : '';
+  if (appPath === '' && appId === '') {
+    errors.push(
+      `verification_type ${type} needs app_path, the application app_build_command builds, `
+      + 'or app_id, an application the device already has',
+    );
+  }
+  return { target: { kind: 'device', appPath, appId }, errors, warnings: [] };
+}
+
+/** The device inputs a type that is not a device's was given, named in one refusal. */
+function deviceInputErrors(input) {
+  const named = DEVICE_TARGET_INPUTS.filter((entry) => chosen(input, entry)).map((entry) => entry.name);
+  if (named.length === 0) {
+    return [];
+  }
+  return [`these inputs apply to verification_type ${DEVICE_TYPES.join(' or ')} only: ${named.join(', ')}`];
+}
+
+/**
+ * The CLI's options for the target, the same for a created job and a claimed
+ * one. A device's simulator is added by the step that runs the CLI, since it
+ * is known only once booted.
+ */
+function targetArgs(target, input) {
+  if (target.kind === 'url') {
+    return ['--url', target.url];
+  }
+  if (target.kind === 'device') {
+    const args = [];
+    if (target.appPath !== '') {
+      args.push('--app', target.appPath);
+    }
+    if (target.appId !== '') {
+      args.push('--app-id', target.appId);
+    }
+    return args;
+  }
+  const args = ['--port', String(target.port)];
+  if (positiveInt(input.appWaitSeconds) !== null) {
+    args.push('--app-wait', String(positiveInt(input.appWaitSeconds)));
+  }
+  return args;
 }
 
 // ─── The collector the verified application reports to ──────────────────────
@@ -570,7 +680,7 @@ function parseHeaders(raw) {
  * account. Empty means it claims. Each entry is said to the workflow's author
  * as what would make it work.
  */
-function forkClaimNeeds({ eventName, ironbeeApiKey, serverUrl, target, appStartCommand, verificationMode }) {
+function forkClaimNeeds({ eventName, ironbeeApiKey, serverUrl, target, appStartCommand, appPath, verificationType, verificationMode }) {
   const needs = [];
   if (eventName !== 'pull_request') {
     needs.push(`the pull_request event (this run is ${eventName || 'another event'})`);
@@ -584,13 +694,21 @@ function forkClaimNeeds({ eventName, ironbeeApiKey, serverUrl, target, appStartC
   if (flavor !== 'github_com') {
     needs.push(`a run on github.com (this one is on ${host})`);
   }
-  if (target === null || target.kind !== 'tunnel') {
-    needs.push('the application on this runner, reached through the tunnel (app_port and no app_url, or a localhost app_url)');
-  }
-  // Started by this action, or nothing would serve the tunnel: the claim is
-  // made, and the run then fails at the start.
-  if (!present(appStartCommand)) {
-    needs.push('app_start_command, so the action starts the application');
+  if (isDeviceType(verificationType)) {
+    // Installed from this run's own build, or the claim would verify whatever
+    // the device already has rather than the pull request.
+    if (!present(appPath)) {
+      needs.push('app_path, so the run installs the application it builds');
+    }
+  } else {
+    if (target === null || target.kind !== 'tunnel') {
+      needs.push('the application on this runner, reached through the tunnel (app_port and no app_url, or a localhost app_url)');
+    }
+    // Started by this action, or nothing would serve the tunnel: the claim is
+    // made, and the run then fails at the start.
+    if (!present(appStartCommand)) {
+      needs.push('app_start_command, so the action starts the application');
+    }
   }
   const requested = String(verificationMode || MODE_AUTO).trim().toLowerCase();
   if (requested !== MODE_AUTO && requested !== MODE_PLATFORM) {
@@ -663,6 +781,7 @@ function skippedPlan(skipReason) {
     verificationType: '',
     canFix: false,
     fixRefused: false,
+    fixUnsupported: false,
     verbose: false,
     excludeFiles: false,
     consoleUrl: '',
@@ -708,25 +827,38 @@ function resolvePlan(input) {
   const hasAnthropicCredential = present(input.anthropicApiKey) || present(input.claudeCodeOauthToken);
   const repositoryPrivate = truthy(input.repositoryPrivate);
 
+  // Read first: the target, the mode, the claim and the fix round depend on it.
+  const { type: verificationType, error: typeError } = resolveVerificationType(input.verificationType);
+  if (typeError) {
+    errors.push(typeError);
+  }
+  const device = isDeviceType(verificationType);
+
   // Read before the credential checks: whether a fork claims depends on it.
-  const { target, errors: targetErrors, warnings: targetWarnings } = resolveTarget({
-    appUrl: input.appUrl,
-    appStartCommand: input.appStartCommand,
-    appPort: input.appPort,
-  });
+  const { target, errors: targetErrors, warnings: targetWarnings } = device
+    ? resolveDeviceTarget(input, verificationType)
+    : resolveTarget({
+      appUrl: input.appUrl,
+      appStartCommand: input.appStartCommand,
+      appPort: input.appPort,
+    });
+  if (!device) {
+    targetErrors.push(...deviceInputErrors(input));
+  }
 
   // A fork's run holds no secret, so the platform verifies it by claim: the
   // run proves itself, and the job is created on the repository's own account.
   const isFork = truthy(input.isFork);
+  const claimInput = {
+    serverUrl: input.serverUrl,
+    target,
+    appStartCommand: input.appStartCommand,
+    appPath: input.appPath,
+    verificationType,
+    verificationMode: input.verificationMode,
+  };
   const forkNeeds = isFork
-    ? forkClaimNeeds({
-      eventName: input.eventName,
-      ironbeeApiKey: input.ironbeeApiKey,
-      serverUrl: input.serverUrl,
-      target,
-      appStartCommand: input.appStartCommand,
-      verificationMode: input.verificationMode,
-    })
+    ? forkClaimNeeds({ ...claimInput, eventName: input.eventName, ironbeeApiKey: input.ironbeeApiKey })
     : [];
   const claim = isFork && forkNeeds.length === 0;
 
@@ -754,14 +886,7 @@ function resolvePlan(input) {
     if (input.eventName === 'issue_comment') {
       // The pull request's own run differs from this one in its event and its
       // key alone, so it is pointed to only when it could claim.
-      const ownRunClaims = forkClaimNeeds({
-        eventName: 'pull_request',
-        ironbeeApiKey: '',
-        serverUrl: input.serverUrl,
-        target,
-        appStartCommand: input.appStartCommand,
-        verificationMode: input.verificationMode,
-      }).length === 0;
+      const ownRunClaims = forkClaimNeeds({ ...claimInput, eventName: 'pull_request', ironbeeApiKey: '' }).length === 0;
       errors.push('this pull request comes from a fork, and a comment run holds this repository\'s secrets — '
         + 'building and starting a fork\'s code here would hand them to whoever opened it'
         + (ownRunClaims
@@ -774,21 +899,17 @@ function resolvePlan(input) {
   }
 
   // Off github.com the repository counts as private, so a scheduled run's
-  // visibility read that failed there cannot make it public.
+  // visibility read that failed there cannot make it public. Both engines
+  // verify a web application or an API, and a device type has the platform alone.
   const resolved = resolveMode({
     verificationMode: input.verificationMode,
     hasAnthropicCredential,
     repositoryPrivate,
     host: githubHost(input.serverUrl).host,
+    deviceType: device ? verificationType : '',
   });
   if (resolved.error) {
     errors.push(resolved.error);
-  }
-  // Both engines verify either: the platform with the harness the CLI's target
-  // word names, the runner with the backend DevTools in place of the browser.
-  const { type: verificationType, error: typeError } = resolveVerificationType(input.verificationType);
-  if (typeError) {
-    errors.push(typeError);
   }
   // A claim runs on the platform, the one engine a run without secrets has.
   const mode = claim ? MODE_PLATFORM : resolved.mode;
@@ -842,8 +963,15 @@ function resolvePlan(input) {
   // still runs and still decides the merge. Saying so is what stops it reading
   // as a broken setup. A claimed run never fixes: its token cannot push, and
   // the claim's own warning names the setting.
-  const canFix = fix && hasAnthropicCredential && !claim;
-  if (mode === MODE_PLATFORM && fix && !hasAnthropicCredential && !claim) {
+  //
+  // A device type never fixes either, whatever the credential: the
+  // verification after a fix would need the application built and installed
+  // again, so a fix would be kept without ever having been built. The report
+  // says so wherever fixing is on, and no credential would change it, so the
+  // missing one is not named.
+  const canFix = fix && hasAnthropicCredential && !claim && !device;
+  const fixUnsupported = device && fix && !claim;
+  if (mode === MODE_PLATFORM && fix && !hasAnthropicCredential && !claim && !device) {
     warnings.push(
       'fix is enabled but no Anthropic credential is set — the run will verify and report, and fix nothing',
     );
@@ -862,10 +990,7 @@ function resolvePlan(input) {
   if (claim) {
     // The platform fixes the job's project, environment, headers and binding,
     // and the CLI refuses those flags in claim mode.
-    cliArgs.push('--port', String(target.port));
-    if (positiveInt(input.appWaitSeconds) !== null) {
-      cliArgs.push('--app-wait', String(positiveInt(input.appWaitSeconds)));
-    }
+    cliArgs.push(...targetArgs(target, input));
     if (positiveInt(input.jobTimeoutMinutes) !== null) {
       cliArgs.push('--timeout', String(positiveInt(input.jobTimeoutMinutes) * 60));
     }
@@ -874,14 +999,7 @@ function resolvePlan(input) {
     }
     cliArgs.push('--json');
   } else if (mode === MODE_PLATFORM && target !== null) {
-    if (target.kind === 'url') {
-      cliArgs.push('--url', target.url);
-    } else {
-      cliArgs.push('--port', String(target.port));
-      if (positiveInt(input.appWaitSeconds) !== null) {
-        cliArgs.push('--app-wait', String(positiveInt(input.appWaitSeconds)));
-      }
-    }
+    cliArgs.push(...targetArgs(target, input));
     for (const header of parseHeaders(input.headers)) {
       cliArgs.push('--header', header);
     }
@@ -919,6 +1037,7 @@ function resolvePlan(input) {
     claim,
     canFix,
     fixRefused,
+    fixUnsupported,
     needsApp,
     // Two verifications whenever a fix round can run and there is something to
     // restart: the first, then one against the repaired application.
@@ -972,6 +1091,9 @@ function readInput() {
     appRestartCommand: process.env.INPUT_APP_RESTART_COMMAND,
     appLogsCommand: process.env.INPUT_APP_LOGS_COMMAND,
     appWaitSeconds: process.env.INPUT_APP_WAIT_SECONDS,
+    appPath: process.env.INPUT_APP_PATH,
+    appId: process.env.INPUT_APP_ID,
+    deviceName: process.env.INPUT_DEVICE_NAME,
     project: process.env.INPUT_IRONBEE_PROJECT,
     environment: process.env.INPUT_IRONBEE_ENVIRONMENT,
     consoleUrl: process.env.INPUT_IRONBEE_CONSOLE_URL,
@@ -1020,6 +1142,7 @@ function writeOutputs(plan) {
     ['claim', plan.claim ? 'true' : 'false'],
     ['can_fix', plan.canFix ? 'true' : 'false'],
     ['fix_refused', plan.fixRefused ? 'true' : 'false'],
+    ['fix_unsupported', plan.fixUnsupported ? 'true' : 'false'],
     ['verbose', plan.verbose ? 'true' : 'false'],
     ['exclude_files', plan.excludeFiles ? 'true' : 'false'],
     ['console_url', plan.consoleUrl],
@@ -1119,8 +1242,16 @@ function main() {
   }
   if (plan.target.kind === 'url') {
     console.log(`Target: ${plan.target.url}`);
+  } else if (plan.target.kind === 'device') {
+    const application = plan.target.appPath !== ''
+      ? `the application built at ${plan.target.appPath}`
+      : `the application ${plan.target.appId}, already on the device`;
+    console.log(`Target: ${application}, on a device of this runner, through a reverse tunnel`);
   } else {
     console.log(`Target: the application on port ${String(plan.target.port)}, through a reverse tunnel`);
+  }
+  if (plan.fixUnsupported) {
+    console.log(`No fix round for verification_type ${plan.verificationType}: the run reports, and fixes nothing`);
   }
   console.log(
     `This configuration needs timeout-minutes of at least ${String(plan.timeoutFloorMinutes)} `
@@ -1141,6 +1272,9 @@ module.exports = {
   resolveMode,
   resolveVerificationType,
   resolveTarget,
+  resolveDeviceTarget,
+  isDeviceType,
+  DEVICE_TYPES,
   resolveRepoBinding,
   resolvePushBase,
   isNonRoutableHost,
