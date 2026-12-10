@@ -1,0 +1,319 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const { chooseSimulator, needsBoot, boot, wait } = require('../scripts/ios-simulator.js');
+
+const SCRIPT = path.join(__dirname, '..', 'scripts', 'ios-simulator.js');
+
+const RUNTIME = 'com.apple.CoreSimulator.SimRuntime.iOS-';
+const TYPE = 'com.apple.CoreSimulator.SimDeviceType.';
+
+function deviceType(name, productFamily = 'iPhone') {
+  return { name, identifier: `${TYPE}${name.replace(/[ ()]+/g, '-')}`, productFamily };
+}
+
+function runtime(id, version, names, extra = {}) {
+  return {
+    identifier: `${RUNTIME}${id}`,
+    version,
+    name: `iOS ${version}`,
+    isAvailable: true,
+    supportedDeviceTypes: names.map((name) => (name.startsWith('iPad') ? deviceType(name, 'iPad') : deviceType(name))),
+    ...extra,
+  };
+}
+
+function device(udid, name, state = 'Shutdown', typeName = name) {
+  return { udid, name, state, isAvailable: true, deviceTypeIdentifier: deviceType(typeName).identifier };
+}
+
+/**
+ * What `xcrun simctl list -j` answers on a runner with three iOS runtimes: an
+ * older one, the newest general one, and a newer one made for the Duo alone,
+ * beside an unavailable one and a watchOS one, which are never taken.
+ */
+function listing(devices = {}) {
+  return {
+    devicetypes: [],
+    runtimes: [
+      runtime('18-5', '18.5', ['iPhone 16', 'iPhone 16 Pro', 'iPhone 16e', 'iPad Air 11-inch (M3)']),
+      runtime('27-2-iPhone19-4', '27.2', ['iPhone Duo']),
+      runtime('26-2', '26.2', ['iPhone 11', 'iPhone 17 Pro', 'iPhone 17', 'iPhone Air', 'iPhone 16e', 'iPad Pro 13-inch (M5)']),
+      runtime('27-0', '27.0', ['iPhone 18'], { isAvailable: false }),
+      { identifier: 'com.apple.CoreSimulator.SimRuntime.watchOS-11-5', version: '11.5', name: 'watchOS 11.5', isAvailable: true, supportedDeviceTypes: [] },
+    ],
+    devices,
+    pairs: {},
+  };
+}
+
+// ─── Which simulator ─────────────────────────────────────────────────────────
+
+test('choice: unnamed, the newest plain iPhone of the newest runtime that has one, and not the Duo\'s runtime', () => {
+  const choice = chooseSimulator(listing(), '');
+  assert.equal(choice.error, null);
+  assert.equal(choice.name, 'iPhone 17');
+  assert.equal(choice.os, 'iOS 26.2');
+  assert.deepEqual(choice.create, { deviceType: `${TYPE}iPhone-17`, runtime: `${RUNTIME}26-2` });
+  assert.equal(choice.udid, '');
+  assert.equal(choice.state, 'Shutdown');
+});
+
+test('choice: a simulator of the chosen model is reused, a booted one first, one of the model\'s name next', () => {
+  const devices = {
+    [`${RUNTIME}26-2`]: [
+      device('A-PRO', 'iPhone 17 Pro'),
+      device('B-RENAMED', 'Build phone', 'Shutdown', 'iPhone 17'),
+      device('C-PLAIN', 'iPhone 17'),
+    ],
+  };
+  assert.equal(chooseSimulator(listing(devices), '').udid, 'C-PLAIN');
+  devices[`${RUNTIME}26-2`][1].state = 'Booted';
+  const booted = chooseSimulator(listing(devices), '');
+  assert.equal(booted.udid, 'B-RENAMED');
+  assert.equal(booted.state, 'Booted');
+  assert.equal(booted.create, null);
+  // An unavailable one, or one of another runtime, is not reused.
+  const elsewhere = {
+    [`${RUNTIME}26-2`]: [{ ...device('D-GONE', 'iPhone 17'), isAvailable: false }],
+    [`${RUNTIME}18-5`]: [device('E-OLD', 'iPhone 17')],
+  };
+  assert.notEqual(chooseSimulator(listing(elsewhere), '').create, null);
+});
+
+test('choice: named, the newest runtime that offers that simulator', () => {
+  const only = chooseSimulator(listing(), 'iPhone 16');
+  assert.equal(only.os, 'iOS 18.5');
+  assert.deepEqual(only.create, { deviceType: `${TYPE}iPhone-16`, runtime: `${RUNTIME}18-5` });
+
+  const both = chooseSimulator(listing(), ' iPhone 16e ');
+  assert.equal(both.os, 'iOS 26.2');
+  assert.equal(both.name, 'iPhone 16e');
+
+  // The Duo is offered by its own runtime alone, so naming it takes that one.
+  const duo = chooseSimulator(listing(), 'iPhone Duo');
+  assert.equal(duo.os, 'iOS 27.2');
+  assert.deepEqual(duo.create, { deviceType: `${TYPE}iPhone-Duo`, runtime: `${RUNTIME}27-2-iPhone19-4` });
+
+  const ipad = chooseSimulator(listing(), 'iPad Pro 13-inch (M5)');
+  assert.equal(ipad.error, null);
+  assert.equal(ipad.os, 'iOS 26.2');
+});
+
+// A self-hosted Mac may keep a simulator of its own name.
+test('choice: a name no runtime offers may be a simulator\'s own', () => {
+  const devices = { [`${RUNTIME}18-5`]: [device('CI-1', 'CI phone', 'Shutdown', 'iPhone 16')] };
+  const choice = chooseSimulator(listing(devices), 'CI phone');
+  assert.equal(choice.error, null);
+  assert.equal(choice.udid, 'CI-1');
+  assert.equal(choice.os, 'iOS 18.5');
+  assert.equal(choice.create, null);
+});
+
+test('choice: an unknown name is refused, with the iPhones the runner offers', () => {
+  const choice = chooseSimulator(listing(), 'iPhone 99');
+  assert.equal(choice.error,
+    'no iOS runtime of this runner\'s Xcode offers a simulator named "iPhone 99", and no simulator has that name. '
+    + 'The iPhones it offers: iPhone Duo, iPhone 11, iPhone 17 Pro, iPhone 17, iPhone Air, iPhone 16e, iPhone 16, iPhone 16 Pro');
+});
+
+test('choice: a runner with no iOS runtime, or no iPhone, is refused', () => {
+  assert.match(chooseSimulator({ runtimes: [] }, '').error, /has no iOS simulator runtime/);
+  assert.match(chooseSimulator({}, 'iPhone 17').error, /has no iOS simulator runtime/);
+  assert.match(chooseSimulator({ runtimes: [runtime('26-2', '26.2', ['iPad Pro 13-inch (M5)'])] }, '').error,
+    /offers an iPhone simulator: name one in device_name/);
+});
+
+// With nothing plain anywhere, an iPhone of the newest runtime is still taken.
+test('choice: unnamed with no plain iPhone, the highest-numbered iPhone', () => {
+  const choice = chooseSimulator({ runtimes: [runtime('26-2', '26.2', ['iPhone Air', 'iPhone 16e', 'iPhone 17 Pro'])] }, '');
+  assert.equal(choice.name, 'iPhone 17 Pro');
+  const duoOnly = chooseSimulator({ runtimes: [runtime('27-2-iPhone19-4', '27.2', ['iPhone Duo'])] }, '');
+  assert.equal(duoOnly.name, 'iPhone Duo');
+});
+
+// A runtime's version read from its identifier when the answer leaves it out.
+test('choice: a runtime without a version is ordered by its identifier', () => {
+  const older = runtime('18-5', '', ['iPhone 16']);
+  const newer = runtime('26-2', '', ['iPhone 17']);
+  delete older.name;
+  const choice = chooseSimulator({ runtimes: [older, newer] }, '');
+  assert.equal(choice.name, 'iPhone 17');
+  assert.equal(chooseSimulator({ runtimes: [older] }, '').os, 'iOS 18.5');
+});
+
+test('choice: a booting simulator is not booted again', () => {
+  assert.equal(needsBoot('Shutdown'), true);
+  assert.equal(needsBoot('Booted'), false);
+  assert.equal(needsBoot('Booting'), false);
+});
+
+// ─── The boot and the wait ───────────────────────────────────────────────────
+
+/** A stand-in for `xcrun`: each `simctl <verb>` answers as `answers` says, and every call is kept. */
+function fakeXcrun(answers) {
+  const calls = [];
+  const run = (args) => {
+    calls.push(args.join(' '));
+    const answer = answers[args[1]] || {};
+    return { status: 0, stdout: '', stderr: '', timedOut: false, ...answer };
+  };
+  return { run, calls };
+}
+
+/** Runs `fn` with the step's output file and the log captured. */
+function captured(fn) {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'simulator-')), 'output');
+  fs.writeFileSync(file, '');
+  const saved = process.env.GITHUB_OUTPUT;
+  const log = console.log;
+  const printed = [];
+  process.env.GITHUB_OUTPUT = file;
+  console.log = (line) => {
+    printed.push(String(line));
+  };
+  try {
+    const ok = fn();
+    return { ok, printed: printed.join('\n'), outputs: fs.readFileSync(file, 'utf8') };
+  } finally {
+    console.log = log;
+    if (saved === undefined) {
+      delete process.env.GITHUB_OUTPUT;
+    } else {
+      process.env.GITHUB_OUTPUT = saved;
+    }
+  }
+}
+
+test('boot: a simulator of the model is made, its boot started, and the outputs written', () => {
+  const xcrun = fakeXcrun({ list: { stdout: JSON.stringify(listing()) }, create: { stdout: 'NEW-UDID\n' } });
+  const result = captured(() => boot({ DEVICE_NAME: '' }, xcrun.run));
+  assert.equal(result.ok, true);
+  assert.deepEqual(xcrun.calls, [
+    'simctl list -j',
+    `simctl create iPhone 17 ${TYPE}iPhone-17 ${RUNTIME}26-2`,
+    'simctl boot NEW-UDID',
+  ]);
+  assert.equal(result.outputs, 'udid=NEW-UDID\nname=iPhone 17\nos=iOS 26.2\nbooted=true\n');
+  assert.match(result.printed, /^Booting the iPhone 17 simulator on iOS 26\.2 \(NEW-UDID\); the build runs meanwhile$/m);
+});
+
+test('boot: one already booted is used as it is, and is not shut down at the end', () => {
+  const devices = { [`${RUNTIME}26-2`]: [device('KEPT', 'iPhone 17', 'Booted')] };
+  const xcrun = fakeXcrun({ list: { stdout: JSON.stringify(listing(devices)) } });
+  const result = captured(() => boot({ DEVICE_NAME: 'iPhone 17' }, xcrun.run));
+  assert.equal(result.ok, true);
+  assert.deepEqual(xcrun.calls, ['simctl list -j']);
+  assert.equal(result.outputs, 'udid=KEPT\nname=iPhone 17\nos=iOS 26.2\nbooted=false\n');
+});
+
+// Booted by someone else between the list and the boot: used, and left running.
+test('boot: a boot refused because it is booted already is no failure', () => {
+  const devices = { [`${RUNTIME}26-2`]: [device('RACE', 'iPhone 17')] };
+  const xcrun = fakeXcrun({
+    list: { stdout: JSON.stringify(listing(devices)) },
+    boot: { status: 149, stderr: 'An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):\nUnable to boot device in current state: Booted\n' },
+  });
+  const result = captured(() => boot({}, xcrun.run));
+  assert.equal(result.ok, true);
+  assert.equal(result.outputs, 'udid=RACE\nname=iPhone 17\nos=iOS 26.2\nbooted=false\n');
+});
+
+test('boot: each failure is named, and writes no output', () => {
+  const failures = [
+    [{ list: { status: 72, stderr: 'xcrun: error: unable to find utility "simctl"' } },
+      /^::error::xcrun simctl list failed: xcrun: error: unable to find utility "simctl"\. An ios verification runs on a macOS runner with Xcode$/m],
+    [{ list: { stdout: 'not json' } }, /^::error::xcrun simctl list answered something that is not JSON$/m],
+    [{ list: { stdout: JSON.stringify(listing()) }, create: { status: 1, stderr: 'Invalid device type' } },
+      /^::error::could not create the iPhone 17 simulator on iOS 26\.2: Invalid device type$/m],
+    [{ list: { stdout: JSON.stringify(listing()) }, create: { stdout: 'NEW' }, boot: { status: 1, stderr: 'Unable to boot: disk full' } },
+      /^::error::could not boot the iPhone 17 simulator on iOS 26\.2 \(NEW\): Unable to boot: disk full$/m],
+    [{ list: { timedOut: true, status: null } }, /^::error::xcrun simctl list failed: it did not answer in time/m],
+  ];
+  for (const [answers, said] of failures) {
+    const result = captured(() => boot({ DEVICE_NAME: '' }, fakeXcrun(answers).run));
+    assert.equal(result.ok, false, String(said));
+    assert.match(result.printed, said);
+    assert.equal(result.outputs, '');
+  }
+  const unknown = fakeXcrun({ list: { stdout: JSON.stringify(listing()) } });
+  const refused = captured(() => boot({ DEVICE_NAME: 'iPhone 99' }, unknown.run));
+  assert.equal(refused.ok, false);
+  assert.match(refused.printed, /^::error::no iOS runtime of this runner's Xcode offers a simulator named "iPhone 99"/m);
+  assert.deepEqual(unknown.calls, ['simctl list -j']);
+});
+
+test('wait: waits for the boot to finish, booting one that never started', () => {
+  const xcrun = fakeXcrun({});
+  const result = captured(() => wait('NEW-UDID', xcrun.run));
+  assert.equal(result.ok, true);
+  assert.deepEqual(xcrun.calls, ['simctl bootstatus NEW-UDID -b']);
+  assert.match(result.printed, /^The simulator NEW-UDID has booted \(waited \d+ s for it\)$/m);
+
+  const failed = captured(() => wait('NEW-UDID', fakeXcrun({ bootstatus: { status: 1, stdout: 'Monitoring boot status for iPhone 17 (NEW-UDID).\n', stderr: 'Device failed to boot\n' } }).run));
+  assert.equal(failed.ok, false);
+  assert.match(failed.printed, /^::error::the simulator NEW-UDID did not finish booting: Device failed to boot$/m);
+
+  const none = fakeXcrun({});
+  const nothing = captured(() => wait('', none.run));
+  assert.equal(nothing.ok, false);
+  assert.match(nothing.printed, /^::error::no simulator to wait for/m);
+  assert.deepEqual(none.calls, []);
+});
+
+// ─── The entry points, as the steps run them ─────────────────────────────────
+
+/** A stub `xcrun` on PATH: it notes every call, lists `listed`, makes `MADE-UDID`, and fails `failing` with 1. */
+function stubXcrun(listed, failing = '') {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'xcrun-stub-'));
+  const calls = path.join(bin, 'calls');
+  const list = path.join(bin, 'list.json');
+  fs.writeFileSync(list, JSON.stringify(listed));
+  fs.writeFileSync(path.join(bin, 'xcrun'), [
+    '#!/usr/bin/env bash',
+    `printf '%s\\n' "$*" >> '${calls}'`,
+    `if [ "$2" = '${failing}' ]; then echo "simctl $2 failed" >&2; exit 1; fi`,
+    `case "$2" in list) cat '${list}' ;; create) echo MADE-UDID ;; esac`,
+    '',
+  ].join('\n'), { mode: 0o755 });
+  return { bin, calls: () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8') : '') };
+}
+
+function entry(args, xcrun, env = {}) {
+  const output = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'simulator-out-')), 'output');
+  fs.writeFileSync(output, '');
+  const result = spawnSync(process.execPath, [SCRIPT, ...args], {
+    encoding: 'utf8',
+    env: { PATH: `${xcrun.bin}${path.delimiter}${process.env.PATH}`, GITHUB_OUTPUT: output, ...env },
+  });
+  return { status: result.status, stdout: result.stdout, outputs: fs.readFileSync(output, 'utf8') };
+}
+
+test('entry: boot and wait run simctl, write the outputs, and exit 1 on a failure', () => {
+  const xcrun = stubXcrun(listing());
+  const booted = entry(['boot'], xcrun, { DEVICE_NAME: 'iPhone 16' });
+  assert.equal(booted.status, 0, booted.stdout);
+  assert.equal(booted.outputs, 'udid=MADE-UDID\nname=iPhone 16\nos=iOS 18.5\nbooted=true\n');
+  const waited = entry(['wait', 'MADE-UDID'], xcrun);
+  assert.equal(waited.status, 0, waited.stdout);
+  assert.equal(xcrun.calls(), [
+    'simctl list -j',
+    `simctl create iPhone 16 ${TYPE}iPhone-16 ${RUNTIME}18-5`,
+    'simctl boot MADE-UDID',
+    'simctl bootstatus MADE-UDID -b',
+    '',
+  ].join('\n'));
+
+  const broken = stubXcrun(listing(), 'bootstatus');
+  const refused = entry(['wait', 'MADE-UDID'], broken);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stdout, /^::error::the simulator MADE-UDID did not finish booting: simctl bootstatus failed$/m);
+
+  assert.equal(entry(['reboot'], xcrun).status, 1);
+});
