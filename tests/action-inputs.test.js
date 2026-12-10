@@ -2435,8 +2435,9 @@ test('action.yml: the simulator boots right after the plan and is waited for rig
   assert.match(STEPS[wait].header, /\n\s+DEVICE_UDID: \$\{\{ steps\.simulator\.outputs\.udid \}\}$/);
   assert.match(STEPS[wait].script, /\n\s+node "\$\{\{ github\.action_path \}\}\/scripts\/ios-simulator\.js" wait "\$DEVICE_UDID"$/);
   assert.match(STEPS[build].header, /\n\s+if: steps\.plan\.outputs\.target_kind == 'device'\n/);
-  // The CLI gets the simulator the boot step chose.
-  assert.match(header('Run platform verification'), /\n\s+DEVICE_UDID: \$\{\{ steps\.simulator\.outputs\.udid \}\}\n/);
+  // The CLI gets the simulator the boot step chose, or the Android device.
+  assert.match(header('Run platform verification'),
+    /\n\s+DEVICE_ID: \$\{\{ steps\.simulator\.outputs\.udid \|\| steps\.emulator\.outputs\.serial \}\}\n/);
 });
 
 // One the action booted is shut down whatever happened, before the gate; one
@@ -2455,7 +2456,7 @@ function deviceBuild(env) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'device-build-'));
   try {
     const out = runPiece('Build the application for the device', 'if [ -n "$APP_INSTALL_COMMAND" ]', null, {}, dir,
-      { APP_INSTALL_COMMAND: '', APP_BUILD_COMMAND: '', APP_PATH: '', ...env });
+      { APP_INSTALL_COMMAND: '', APP_BUILD_COMMAND: '', APP_PATH: '', APP_FILE: '.app', ...env });
     return { dir, status: 0, out };
   } catch (error) {
     return { dir, status: error.status, out: String(error.stdout) };
@@ -2507,13 +2508,13 @@ function devicePlatformCall(env) {
 }
 
 test('platform run: an iOS application\'s CLI call names the simulator by its udid', () => {
-  const keyed = devicePlatformCall({ CLAIM: 'false', CLAIM_PROOF_PATH: '', CLI_ARGS: '--app\nbuild/My App.app\n--pr\n7\n--json', DEVICE_UDID: 'SIM-UDID-1' });
+  const keyed = devicePlatformCall({ CLAIM: 'false', CLAIM_PROOF_PATH: '', CLI_ARGS: '--app\nbuild/My App.app\n--pr\n7\n--json', DEVICE_ID: 'SIM-UDID-1' });
   assert.match(keyed, /^argv=verify run ios --app build\/My App\.app --pr 7 --json --device SIM-UDID-1$/m);
 
   // A fork's claim: the same call, the proof in the environment alone.
   const proofPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'proof-')), 'proof');
   fs.writeFileSync(proofPath, 'ef'.repeat(32), { mode: 0o600 });
-  const claimed = devicePlatformCall({ CLAIM: 'true', CLAIM_PROOF_PATH: proofPath, CLI_ARGS: '--app\nbuild/My.app\n--pr\n7\n--json', DEVICE_UDID: 'SIM-UDID-1' });
+  const claimed = devicePlatformCall({ CLAIM: 'true', CLAIM_PROOF_PATH: proofPath, CLI_ARGS: '--app\nbuild/My.app\n--pr\n7\n--json', DEVICE_ID: 'SIM-UDID-1' });
   assert.match(claimed, /^argv=verify run ios --app build\/My\.app --pr 7 --json --device SIM-UDID-1$/m);
   assert.match(claimed, new RegExp(`^proof=${'ef'.repeat(32)}$`, 'm'));
 
@@ -2609,4 +2610,102 @@ test('outcome: an iOS run that fails runs no fix round and no re-verification, w
   assert.equal(evaluate(lineConditionOf('Fix the reported issues'), web), true);
   assert.equal(evaluate(lineConditionOf('Re-verify after the fix'), { ...web, 'steps.platform-fix.outputs.fixed': 'true' }), true);
   assert.equal(evaluate(lineConditionOf('Re-verify after the fix'), { ...ios, 'steps.platform-fix.outputs.fixed': 'true' }), false);
+});
+
+// ─── An Android application ──────────────────────────────────────────────────
+
+// Prepared right after the plan, beside the simulator's boot, and waited for
+// right before the verification, so the CLI install and the build run while
+// the emulator boots.
+test('action.yml: the Android device is prepared right after the plan and waited for right before the verification', () => {
+  const names = STEPS.map((s) => s.name);
+  const prepare = names.indexOf('Prepare the Android device');
+  const build = names.indexOf('Build the application for the device');
+  const wait = names.indexOf('Wait for the Android device');
+  const verify = names.indexOf('Run platform verification');
+  assert.equal(prepare, names.indexOf('Boot the iOS simulator') + 1);
+  assert.ok(prepare < names.indexOf('Install IronBee CLI'));
+  assert.ok(build < wait);
+  // Only the iOS wait, which never runs beside it, stands between.
+  assert.equal(wait, verify - 2);
+  assert.equal(names[wait + 1], 'Wait for the iOS simulator');
+
+  assert.match(STEPS[prepare].header, /\n\s+id: emulator\n\s+if: steps\.plan\.outputs\.verification_type == 'android'\n/);
+  assert.match(STEPS[prepare].header, /\n\s+DEVICE_NAME: \$\{\{ inputs\.device_name \}\}\n\s+DEVICE_IMAGE: \$\{\{ inputs\.device_image \}\}$/);
+  assert.match(STEPS[prepare].script, /\n\s+node "\$\{\{ github\.action_path \}\}\/scripts\/android-emulator\.js" prepare$/);
+  assert.match(STEPS[wait].header, /\n\s+if: steps\.plan\.outputs\.verification_type == 'android'\n/);
+  for (const line of [
+    'DEVICE_SERIAL: ${{ steps.emulator.outputs.serial }}',
+    'DEVICE_BOOTED: ${{ steps.emulator.outputs.booted }}',
+    'ADB_DIR: ${{ steps.emulator.outputs.adb_dir }}',
+    'EMULATOR_LOG: ${{ steps.emulator.outputs.log }}',
+  ]) {
+    assert.ok(STEPS[wait].header.split('\n').map((candidate) => candidate.trim()).includes(line), line);
+  }
+  assert.match(STEPS[wait].script, /\n\s+node "\$\{\{ github\.action_path \}\}\/scripts\/android-emulator\.js" wait$/);
+});
+
+// The CLI talks to the adb server the device step started, with the SDK's own adb.
+test('action.yml: the verification puts the device step\'s adb first, after the action\'s Node.js', () => {
+  assert.match(header('Run platform verification'), /\n\s+ADB_DIR: \$\{\{ steps\.emulator\.outputs\.adb_dir \}\}\n/);
+  const script = step('Run platform verification');
+  const own = script.indexOf(ACTION_EXPORT);
+  const adb = script.indexOf('if [ -n "$ADB_DIR" ]; then\n          export PATH="$ADB_DIR:$PATH"\n        fi');
+  assert.ok(own !== -1 && adb > own && adb < script.indexOf('ironbee verify run'));
+});
+
+test('platform run: an Android application\'s CLI call names the device by its serial', () => {
+  const keyed = devicePlatformCall({
+    CLAIM: 'false', CLAIM_PROOF_PATH: '', VERIFICATION_TYPE: 'android',
+    CLI_ARGS: '--app\napp/build/outputs/apk/debug/app-debug.apk\n--app-id\nai.ironbee.trialapp\n--pr\n7\n--json', DEVICE_ID: 'emulator-5554',
+  });
+  assert.match(keyed, /^argv=verify run android --app app\/build\/outputs\/apk\/debug\/app-debug\.apk --app-id ai\.ironbee\.trialapp --pr 7 --json --device emulator-5554$/m);
+});
+
+test('device build: an .apk is a file, and a missing one is named as an .apk', () => {
+  const built = deviceBuild({ APP_BUILD_COMMAND: 'mkdir -p out && echo apk > out/app-debug.apk', APP_PATH: 'out/app-debug.apk', APP_FILE: '.apk' });
+  assert.equal(built.status, 0, built.out);
+  const missing = deviceBuild({ APP_BUILD_COMMAND: 'true', APP_PATH: 'out/app-release.apk', APP_FILE: '.apk' });
+  assert.equal(missing.status, 1);
+  assert.match(missing.out, /^::error::app_path 'out\/app-release\.apk' is not there after the build: name the \.apk app_build_command writes, relative to working_directory$/m);
+  assert.match(header('Build the application for the device'),
+    /\n\s+APP_FILE: \$\{\{ steps\.plan\.outputs\.verification_type == 'android' && '\.apk' \|\| '\.app' \}\}\n/);
+});
+
+// One the action started is shut down whatever happened, before the gate; a
+// device that was online before the job is left as it was.
+test('action.yml: an emulator the action started is shut down at the end, before the gate', () => {
+  const names = STEPS.map((s) => s.name);
+  const shut = names.indexOf('Shut down the Android emulator');
+  assert.ok(shut > names.indexOf('Run platform verification'));
+  assert.ok(shut < names.length - 1);
+  assert.match(STEPS[shut].header, /\n\s+if: always\(\) && steps\.emulator\.outputs\.booted == 'true'\n/);
+
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'adb-stub-'));
+  const calls = path.join(bin, 'calls');
+  fs.writeFileSync(path.join(bin, 'adb'), `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${quote(calls)}\nexit "\${ADB_EXIT:-0}"\n`, { mode: 0o755 });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'emulator-stop-'));
+  runPiece('Shut down the Android emulator', '"${ADB_DIR', null, {}, dir, { ADB_DIR: bin, DEVICE_SERIAL: 'emulator-5554' });
+  assert.equal(fs.readFileSync(calls, 'utf8'), '-s emulator-5554 emu kill\n');
+  const refused = runPiece('Shut down the Android emulator', '"${ADB_DIR', null, {}, dir, { ADB_DIR: bin, DEVICE_SERIAL: 'emulator-5554', ADB_EXIT: '1' });
+  assert.match(refused, /^::warning::could not shut down the emulator emulator-5554$/m);
+});
+
+test('outcome: an Android run that fails runs no fix round and no re-verification, whatever the credential', () => {
+  const { resolvePlan } = require('../scripts/resolve-plan.js');
+  const plan = resolvePlan({
+    ironbeeApiKey: 'ib-key', anthropicApiKey: 'sk-ant', fix: 'true', verificationMode: 'auto', repositoryPrivate: 'true',
+    isFork: 'false', eventName: 'pull_request', prNumber: '7', verificationType: 'android', appPath: 'app-debug.apk',
+  });
+  assert.equal(plan.ok, true, plan.errors.join(' '));
+  const outputs = {
+    'steps.plan.outputs.mode': plan.mode,
+    'steps.plan.outputs.can_fix': String(plan.canFix),
+    'steps.plan.outputs.needs_app': String(plan.needsApp),
+    'steps.job.outputs.verdict': 'fail',
+    'steps.platform-fix.outputs.fixed': 'true',
+  };
+  for (const name of ['Install Claude Code CLI for the fix round', 'Fix the reported issues', 'Re-verify after the fix']) {
+    assert.equal(evaluate(lineConditionOf(name), outputs), false, name);
+  }
 });

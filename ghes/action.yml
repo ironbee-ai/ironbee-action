@@ -156,13 +156,15 @@ inputs:
   # ── What to verify, and what to do about it ────────────────────────
   verification_type:
     description: >-
-      What is verified — one of: web, api, ios. "web" verifies a web application in
-      a browser. "api" verifies an API by calling it (HTTP, GraphQL, gRPC,
-      WebSocket), on the platform and on this runner alike; on this runner it
-      turns the backend DevTools on and the browser DevTools off, and installs
-      no browser. "ios" verifies the iOS application app_path names on a
-      simulator of this runner, a macOS one with the Xcode the application
-      needs. It runs on the platform only, and no fix round follows it.
+      What is verified — one of: web, api, ios, android. "web" verifies a web
+      application in a browser. "api" verifies an API by calling it (HTTP,
+      GraphQL, gRPC, WebSocket), on the platform and on this runner alike; on
+      this runner it turns the backend DevTools on and the browser DevTools
+      off, and installs no browser. "ios" verifies the iOS application app_path
+      names on a simulator of this runner, a macOS one with the Xcode the
+      application needs. "android" verifies the Android application app_path
+      names on an emulator of this runner, a Linux one, or on a device already
+      online. Both run on the platform only, and no fix round follows them.
     required: false
     default: 'web'
   verification_prompt:
@@ -208,8 +210,8 @@ inputs:
   app_build_command:
     description: >-
       Command to build the application before verification (e.g. "npm run
-      build"). For verification_type ios it builds the .app app_path names, in
-      a step of its own while the simulator boots.
+      build"). For verification_type ios or android it builds the .app or the
+      .apk app_path names, in a step of its own while the device boots.
     required: false
     default: ''
   app_start_command:
@@ -285,25 +287,37 @@ inputs:
     default: ''
   app_path:
     description: >-
-      For verification_type ios: the .app app_build_command builds for the
-      simulator, relative to working_directory. It is installed on the
-      simulator before the job. A pull request from a fork needs it to claim.
+      For verification_type ios or android: the .app app_build_command builds
+      for the simulator, or the .apk it builds, relative to working_directory.
+      It is installed on the device before the job. A pull request from a fork
+      needs it to claim.
     required: false
     default: ''
   app_id:
     description: >-
-      For verification_type ios: the application's bundle id. Empty reads it
-      from app_path. Given alone, nothing is installed and the simulator must
-      already have the application.
+      For verification_type ios or android: the application's bundle id, or
+      its package name. Empty reads it from app_path. Given alone, nothing is
+      installed and the device must already have the application.
     required: false
     default: ''
   device_name:
     description: >-
       For verification_type ios: the simulator, by name (e.g. "iPhone 17 Pro"),
       on the newest iOS runtime of the runner's Xcode that offers it. Empty
-      takes the newest iPhone.
+      takes the newest iPhone. For verification_type android: the serial of a
+      device online already (e.g. "emulator-5554"). Empty takes the single one
+      online, or boots an emulator when none is.
     required: false
     default: ''
+  device_image:
+    description: >-
+      For verification_type android: the system image of the emulator the
+      action boots when no device is online. A tag on API 34 for the runner's
+      architecture (google_atd, the image made for automated tests, or
+      google_apis, google_apis_playstore), or a whole sdkmanager package (e.g.
+      "system-images;android-35;google_apis;x86_64").
+    required: false
+    default: 'google_atd'
 
   # ── GitHub ─────────────────────────────────────────────────────────
   github_token:
@@ -547,6 +561,7 @@ runs:
         INPUT_APP_PATH: ${{ inputs.app_path }}
         INPUT_APP_ID: ${{ inputs.app_id }}
         INPUT_DEVICE_NAME: ${{ inputs.device_name }}
+        INPUT_DEVICE_IMAGE: ${{ inputs.device_image }}
         INPUT_IRONBEE_PROJECT: ${{ inputs.ironbee_project }}
         # The deployment environment is the one GitHub actually hands us, and
         # only on a deployment event. A job's own `environment:` key reaches the
@@ -663,6 +678,24 @@ runs:
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         node "${{ github.action_path }}/../scripts/ios-simulator.js" boot
+
+    # ── An Android application's device ────────────────────────────────
+    #
+    # A device already online is used as it is. Otherwise the emulator and its
+    # image are installed, the device is made and its boot started here, and it
+    # is waited for right before the verification, so the CLI installs and the
+    # application builds while it boots. The script decides each step.
+    - name: Prepare the Android device
+      id: emulator
+      if: steps.plan.outputs.verification_type == 'android'
+      shell: bash
+      env:
+        ACTION_BIN: ${{ steps.node.outputs.path }}
+        DEVICE_NAME: ${{ inputs.device_name }}
+        DEVICE_IMAGE: ${{ inputs.device_image }}
+      run: |
+        export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
+        node "${{ github.action_path }}/../scripts/android-emulator.js" prepare
 
     # ── Preflight: refuse what cannot work, before installing anything ─
     - name: Check the deployment is reachable
@@ -1185,6 +1218,7 @@ runs:
         APP_INSTALL_COMMAND: ${{ inputs.app_install_command }}
         APP_BUILD_COMMAND: ${{ inputs.app_build_command }}
         APP_PATH: ${{ inputs.app_path }}
+        APP_FILE: ${{ steps.plan.outputs.verification_type == 'android' && '.apk' || '.app' }}
       run: |
         if [ -n "$APP_INSTALL_COMMAND" ]; then
           echo "::group::Installing application dependencies"
@@ -1197,8 +1231,8 @@ runs:
           echo "::endgroup::"
         fi
         # Said here, by the input's name, rather than by the CLI after the wait.
-        if [ -n "$APP_PATH" ] && [ ! -d "$APP_PATH" ]; then
-          echo "::error::app_path '$APP_PATH' is not there after the build: name the .app app_build_command writes, relative to working_directory"
+        if [ -n "$APP_PATH" ] && [ ! -e "$APP_PATH" ]; then
+          echo "::error::app_path '$APP_PATH' is not there after the build: name the $APP_FILE app_build_command writes, relative to working_directory"
           exit 1
         fi
 
@@ -1253,6 +1287,21 @@ runs:
         set +m
         echo "Started the application (pid $(cat .ironbee/app.pid)); waiting for it happens in the CLI"
 
+    # The emulator's boot started before the build, finished here, and the
+    # system given time to settle. A device online already is only waited for.
+    - name: Wait for the Android device
+      if: steps.plan.outputs.verification_type == 'android'
+      shell: bash
+      env:
+        ACTION_BIN: ${{ steps.node.outputs.path }}
+        DEVICE_SERIAL: ${{ steps.emulator.outputs.serial }}
+        DEVICE_BOOTED: ${{ steps.emulator.outputs.booted }}
+        ADB_DIR: ${{ steps.emulator.outputs.adb_dir }}
+        EMULATOR_LOG: ${{ steps.emulator.outputs.log }}
+      run: |
+        export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
+        node "${{ github.action_path }}/../scripts/android-emulator.js" wait
+
     # The boot started before the build, finished here. The CLI then finds it booted.
     - name: Wait for the iOS simulator
       if: steps.plan.outputs.verification_type == 'ios'
@@ -1281,10 +1330,16 @@ runs:
         CLAIM_PROOF_PATH: ${{ steps.claim-proof.outputs.proof_path }}
         # The CLI's target word, checked by the plan.
         VERIFICATION_TYPE: ${{ steps.plan.outputs.verification_type }}
-        # The simulator the action booted, for an iOS application.
-        DEVICE_UDID: ${{ steps.simulator.outputs.udid }}
+        # The device the action chose: the simulator's udid, or the Android
+        # device's serial.
+        DEVICE_ID: ${{ steps.simulator.outputs.udid || steps.emulator.outputs.serial }}
+        # The adb the device step used, so the CLI talks to the same adb server.
+        ADB_DIR: ${{ steps.emulator.outputs.adb_dir }}
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
+        if [ -n "$ADB_DIR" ]; then
+          export PATH="$ADB_DIR:$PATH"
+        fi
         mkdir -p .ironbee/artifacts
 
         # Exported only when set. The CLI reads this variable before it reads
@@ -1315,9 +1370,10 @@ runs:
           fi
         done < <(node "${{ github.action_path }}/../scripts/resolve-plan.js" --secret-header-args "--claim=$CLAIM")
 
-        # By its udid, which names one simulator where a name can match several.
-        if [ -n "$DEVICE_UDID" ]; then
-          ARGS+=("--device" "$DEVICE_UDID")
+        # A simulator by its udid, which names one where a name can match
+        # several, and an Android device by its serial.
+        if [ -n "$DEVICE_ID" ]; then
+          ARGS+=("--device" "$DEVICE_ID")
         fi
 
         # A fork's claim: the proof reaches the CLI through its environment,
@@ -2135,6 +2191,17 @@ runs:
         DEVICE_UDID: ${{ steps.simulator.outputs.udid }}
       run: |
         xcrun simctl shutdown "$DEVICE_UDID" || echo "::warning::could not shut down the simulator $DEVICE_UDID"
+
+    # The same for an emulator the action started. A device that was online
+    # before the job is left running.
+    - name: Shut down the Android emulator
+      if: always() && steps.emulator.outputs.booted == 'true'
+      shell: bash
+      env:
+        DEVICE_SERIAL: ${{ steps.emulator.outputs.serial }}
+        ADB_DIR: ${{ steps.emulator.outputs.adb_dir }}
+      run: |
+        "${ADB_DIR:+$ADB_DIR/}adb" -s "$DEVICE_SERIAL" emu kill || echo "::warning::could not shut down the emulator $DEVICE_SERIAL"
 
     # Replaces the "started" reaction with the outcome, so the comment carries
     # the answer at a glance. Before the gate rather than after it: the gate is
