@@ -36,6 +36,12 @@ Nothing is written to disk for it; the values live only in those steps' environm
 
 The steps: `Boot the iOS simulator` runs right after the plan (`ios-simulator.js boot` chooses the simulator from `xcrun simctl list -j`, makes one of the model when the runtime has none, and starts `simctl boot`). `Build the application for the device` runs `app_install_command` and `app_build_command` and starts nothing. `Wait for the iOS simulator` (`simctl bootstatus -b`) runs right before `Run platform verification`, which adds `--device` with the booted udid. `Shut down the iOS simulator` stops one the action booted, before the gate.
 
+## An Android application
+
+`verification_type: android` is the second device type, under the same rules, with an `.apk` in `app_path` and a package name in `app_id`. The CLI call is `ironbee verify run android --app <app_path> [--app-id <app_id>] --device <serial>`. `device_name` is the serial of a device online already, and `device_image` (Android's alone in `DEVICE_TARGET_INPUTS`, refused for `ios`) is the system image of an emulator the action boots: a tag on API 34 for the runner's architecture (`google_atd` by default) or a whole sdkmanager package, checked by the plan.
+
+The steps: `Prepare the Android device` runs right after the iOS boot step. `android-emulator.js prepare` reads `adb devices`, and a device online is used as it is, with nothing installed or changed. Otherwise, on Linux: KVM for the runner's user (udev's rule, only when `/dev/kvm` is not open to it), the SDK's folder for that user (only when not writable), `ANDROID_AVD_HOME` given to avdmanager and the emulator alike, the Haskell and CodeQL toolchains removed on a GitHub-hosted runner only (never the NDK or .NET, which the build after it may need), the emulator and the image through sdkmanager with three tries, the device made with a 2 GB data partition, and the emulator started detached with the runner's cores and 3 GB, its log in `RUNNER_TEMP`. `Wait for the Android device` runs right before the iOS wait: the boot's end, then, for an emulator the action started, the error dialogs and the animations off and the wait until the guest's load is under 3. `Run platform verification` adds `--device` with the serial and puts the device step's adb first on its `PATH`. `Shut down the Android emulator` stops one the action started (`adb emu kill`), before the gate.
+
 ## How It Works (local mode)
 
 1. Installs `@ironbee-ai/cli` and `@anthropic-ai/claude-code` globally
@@ -63,10 +69,13 @@ action.yml                # Composite action definition — steps only
 ghes/action.yml           # GitHub Enterprise Server entry point, generated from
                           #   action.yml by scripts/build-ghes-action.js
 scripts/
-  resolve-plan.js         # mode, what is verified (web / api / ios), target, port, repo
+  resolve-plan.js         # mode, what is verified (web / api / ios / android), target, port, repo
                           #   binding, CLI flags, budget floor, and whether a fork's run claims
   ios-simulator.js        # the simulator an ios run verifies on, from simctl's list: its
                           #   boot started before the build, and the wait for it after
+  android-emulator.js     # the device an android run verifies on: one online already, or an
+                          #   emulator installed, made and started before the build, and
+                          #   the wait for it to boot and settle after
   github-host.js          # the host of the server URL and its flavor (github_com /
                           #   ghe_com / ghes), for `gh` and the artifact steps
   claim-proof.js          # a fork's claim: the masked proof, and the artifact its hash names
@@ -114,7 +123,7 @@ Grouped by area in `action.yml`, in this order, and the README table mirrors it.
 **Claude auth (one required):** `anthropic_api_key`, `claude_code_oauth_token`
 **Claude Code — install & runtime (local only):** `claude_code_cli_version`, `claude_code_model`, `claude_code_max_turns`, `claude_code_args`
 **What to verify:** `verification_type`, `verification_prompt`, `verification_context`, `verification_apply_fix`
-**App:** `app_install_command`, `app_build_command`, `app_start_command`, `app_url`, `app_port`, `app_wait_seconds`, `app_headers`, `app_secret_headers`, and for `ios` `app_path`, `app_id`, `device_name`
+**App:** `app_install_command`, `app_build_command`, `app_start_command`, `app_url`, `app_port`, `app_wait_seconds`, `app_headers`, `app_secret_headers`, and for `ios` and `android` `app_path`, `app_id`, `device_name`, and for `android` `device_image`
 **GitHub:** `github_token`
 **Options:** `working_directory`, `verbose`
 
