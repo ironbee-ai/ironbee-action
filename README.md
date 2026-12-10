@@ -31,6 +31,8 @@ The verification itself can run in one of two places. Everything after it — th
 
 Off github.com (a GHE.com tenant, a GitHub Enterprise Server) the repository counts as private whatever its visibility: the platform reads it only through the App registered for its host. See [GitHub Enterprise](#github-enterprise).
 
+An iOS application is verified on the platform only, whatever the repository. See [An iOS application](#an-ios-application).
+
 ## A web application or an API
 
 `verification_type` says what is verified. `web`, the default, is a web
@@ -65,6 +67,62 @@ runner, and both run in either mode.
   answers `app_secret_headers` says to check that their credentials are valid
   for the API. Plain `app_headers` carry no credentials. On
   this runner the headers do nothing, so say it in `verification_context`.
+
+## An iOS application
+
+`verification_type: ios` verifies an iOS application on a simulator of the
+runner. The action builds the application with `app_build_command`, and the
+IronBee CLI installs the `.app` that `app_path` names on the simulator. The
+platform's agent then drives the application through a reverse tunnel, and
+records it as it does a web application.
+
+```yaml
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ironbee-ai/ironbee-action@v1
+        with:
+          ironbee_api_key: ${{ secrets.IRONBEE_API_KEY }}
+          verification_type: ios
+          app_build_command: >-
+            xcodebuild -project MyApp.xcodeproj -scheme MyApp -configuration Debug
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build build
+          app_path: build/Build/Products/Debug-iphonesimulator/MyApp.app
+```
+
+- **A macOS runner with the Xcode the application needs.** The runner's image
+  decides the Xcode, its iOS SDK and the simulators it has, so pick the
+  `runs-on` image the application builds on.
+- **The simulator.** `device_name` names it, such as `iPhone 17 Pro`, and the
+  action takes the newest iOS runtime that offers it. Empty, the default, takes
+  the newest iPhone. A simulator of that model already on the runner is used,
+  and one is made when there is none.
+- **The boot overlaps the build.** The action starts the simulator's boot before
+  `app_install_command` and `app_build_command` run, in a step of their own, and
+  waits for it to finish right before the verification. A simulator the action
+  booted is shut down at the end of the job.
+- **The application.** `app_path` is the `.app` the build writes for the
+  simulator, relative to `working_directory`. `app_id` is its bundle id, read
+  from the build when empty. With `app_id` alone nothing is installed, so the
+  simulator must have the application already.
+- **Nothing is started.** `app_start_command`, `app_url`, `app_port`,
+  `app_restart_command`, `app_logs_command`, `app_wait_seconds`, `app_headers`
+  and `app_secret_headers` describe a web application or an API, and a run of
+  this type that sets any of them is refused, naming them.
+- **The platform only.** `auto` verifies on the platform, for a private
+  repository with an Anthropic credential too, and `verification_mode: local`
+  is refused. A private repository needs the IronBee GitHub App, as for any
+  platform run, or `ironbee_bind_repository: false`.
+- **No fix round.** A failed run is reported and nothing is fixed, whatever the
+  credential: the verification after a fix would need the application built
+  and installed again. With `verification_apply_fix` on, the default, the
+  report says that fixes are not applied for this type.
+- **A pull request from a fork** claims the verification when `app_path` is
+  set. See [Pull Requests From Forks](#pull-requests-from-forks).
 
 ## What a run does
 
@@ -309,7 +367,9 @@ A fork's run claims when all of these hold:
   usual `${{ secrets.IRONBEE_API_KEY }}` is fine.
 - The run is on github.com.
 - `app_start_command` starts the application on the runner, with `app_port` or
-  a localhost `app_url`, and IronBee reaches it through the tunnel.
+  a localhost `app_url`, and IronBee reaches it through the tunnel. With
+  `verification_type: ios`, `app_path` names the application the run builds
+  instead.
 - `verification_mode` is `auto` or `platform`.
 
 Any other fork run is refused, and the error says what is missing.
@@ -661,13 +721,13 @@ For any IronBee CLI setting not exposed as a dedicated input, pass a JSON object
 | `claude_code_max_turns` | No | `100` | Maximum conversation turns for the agent that runs on this runner |
 | `claude_code_args` | No | | Additional Claude Code CLI arguments |
 | **What to verify, and what to do about it** | | | |
-| `verification_type` | No | `web` | `web` verifies a web application in a browser, `api` an API by calling it (HTTP, GraphQL, gRPC, WebSocket). Both modes take either. On this runner `api` turns the backend DevTools on and the browser off, and installs no browser. See [A web application or an API](#a-web-application-or-an-api) |
+| `verification_type` | No | `web` | `web` verifies a web application in a browser, `api` an API by calling it (HTTP, GraphQL, gRPC, WebSocket). Both modes take either. On this runner `api` turns the backend DevTools on and the browser off, and installs no browser. See [A web application or an API](#a-web-application-or-an-api). `ios` verifies the iOS application `app_path` names on a simulator of a macOS runner, on the platform only and with no fix round. See [An iOS application](#an-ios-application) |
 | `verification_prompt` | No | | Additional instructions for the verification agent. Reaches whichever engine runs |
 | `verification_context` | No | | Notes about the environment under test that every run needs, such as how to sign in or what is switched off. Sent beside the prompt in every verification and re-verification, whether the prompt is `verification_prompt`, a comment's or none. Reaches whichever engine runs. See [Notes about the environment](#notes-about-the-environment) |
 | `verification_apply_fix` | No | `true` | Apply fixes for the issues a failing verification reports. Needs an Anthropic credential; without one the run verifies and reports only |
 | **Application under test** | | | |
 | `app_install_command` | No | | Command to install dependencies |
-| `app_build_command` | No | | Command to build the application |
+| `app_build_command` | No | | Command to build the application. With `verification_type: ios` it builds the `.app` that `app_path` names, in a step of its own while the simulator boots |
 | `app_start_command` | No | | Command to start the application. It runs with `IRONBEE_COLLECTOR_URL` and `IRONBEE_API_KEY` in its environment, the collector of this run's stage, for the application's own telemetry |
 | `app_url` | No | | Application URL for verification. A **routable** URL is verified as a deployment; a `localhost` one means the application runs on this runner and is reached through a reverse tunnel |
 | `app_port` | No | | Local port the application listens on, for a tunnelled target. Required when `app_start_command` is set without an `app_url`, or when `app_url` points at localhost without a port. No default — a guessed port tunnels to nothing. The port in `app_url` wins when both name one |
@@ -676,6 +736,9 @@ For any IronBee CLI setting not exposed as a dedicated input, pass a JSON object
 | `app_wait_seconds` | No | | How long to wait for the local application to accept connections. Empty uses the CLI default (60s). When the process `app_start_command` started exits with an error status before then (a build inside it failed, the server crashed at boot, a wrong command) and the port stays closed a few seconds after, the run stops waiting and fails, with the last lines of `app.log` in the job log. One that exits with 0, having handed the application off (`docker compose up -d`, a process manager), is waited for as before |
 | `app_headers` | No | | Request headers for a deployed URL, one `Name: value` per line. **Non-secret values only** — they are stored in the clear and readable by anyone with any of the account's credentials |
 | `app_secret_headers` | No | | Request headers whose values are secret — a deployment-protection bypass, an environment token. Same `Name: value` per line, from a GitHub secret. Encrypted before storage and never read back |
+| `app_path` | No | | With `verification_type: ios`, the `.app` that `app_build_command` builds for the simulator, relative to `working_directory`. It is installed on the simulator before the job. A pull request from a fork needs it to claim |
+| `app_id` | No | | With `verification_type: ios`, the application's bundle id. Empty reads it from `app_path`. Given alone, nothing is installed and the simulator must have the application already |
+| `device_name` | No | | With `verification_type: ios`, the simulator by name, such as `iPhone 17 Pro`, on the newest iOS runtime that offers it. Empty takes the newest iPhone |
 | **GitHub** | | | |
 | `github_token` | No | `github.token` | GitHub token for PR operations |
 | **Action — general behaviour** | | | |
@@ -718,6 +781,7 @@ nobody validates is a setting that silently did not apply.
 
 - **PR trigger** — fixes are committed and pushed to the PR branch
 - **Push / Manual / Scheduled** — fixes go to a new branch and a PR is opened
+- **`verification_type: ios`** — nothing is fixed, and the report says so (see [An iOS application](#an-ios-application))
 
 The action performs the commit and the push itself. The agent only edits files.
 Only what a fix changed is committed. In platform mode the install and the build
