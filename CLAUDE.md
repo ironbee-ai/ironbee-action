@@ -16,7 +16,7 @@ Platform mode skips every local-only setup step (Chromium, DevTools, MCP, `ironb
 
 ## A pull request from a fork
 
-Its `pull_request` run holds no secret, so the plan's `claim` output is `true` when that run has no `ironbee_api_key`, is on github.com, has a tunnel target and an `app_start_command`, and `verification_mode` is `auto` or `platform`. Then the mode is platform, two steps make a masked proof (`claim-proof.js`) and upload the artifact its SHA-256 names (a `uses:` step, since a composite's `run:` step has no runtime token), and the CLI gets the proof as `IRONBEE_CLAIM_PROOF` in its environment, never in argv. The proof is kept from everyone outside the run. Code inside it, the pull request's own included, can read it, and can claim only that run's job with it. A claimed run sends no header anywhere (the steps pass `--claim=$CLAIM` to `resolve-plan.js`'s header entry points), posts no comment and runs no fix round. `read-job.js` turns the four refusals that are the maintainer's settings or the platform's state (`NOT_ENABLED`, `LIMIT_REACHED`, `UNAVAILABLE`, `STALE_RUN`) into `claim_refusal` and a notice, and the gate lets those through. Every other fork run, a comment run included, is refused by the plan with what is missing.
+Its `pull_request` run holds no secret, so the plan's `claim` output is `true` when that run has no `ironbee_api_key`, is on github.com, has a tunnel target and an `app_start_command` (for `ios`, an `app_path` instead), and `verification_mode` is `auto` or `platform`. Then the mode is platform, two steps make a masked proof (`claim-proof.js`) and upload the artifact its SHA-256 names (a `uses:` step, since a composite's `run:` step has no runtime token), and the CLI gets the proof as `IRONBEE_CLAIM_PROOF` in its environment, never in argv. The proof is kept from everyone outside the run. Code inside it, the pull request's own included, can read it, and can claim only that run's job with it. A claimed run sends no header anywhere (the steps pass `--claim=$CLAIM` to `resolve-plan.js`'s header entry points), posts no comment and runs no fix round. `read-job.js` turns the four refusals that are the maintainer's settings or the platform's state (`NOT_ENABLED`, `LIMIT_REACHED`, `UNAVAILABLE`, `STALE_RUN`) into `claim_refusal` and a notice, and the gate lets those through. Every other fork run, a comment run included, is refused by the plan with what is missing.
 
 ## The application's own telemetry
 
@@ -29,6 +29,12 @@ Nothing is written to disk for it; the values live only in those steps' environm
 ## A web application or an API
 
 `verification_type` (`web` by default, or `api`) is resolved and checked by `resolve-plan.js` and published as the plan's `verification_type` output. On the platform it is the CLI's target word, `ironbee verify run "$VERIFICATION_TYPE"`, in both the verification and the re-verification, a fork's claim included: the CLI's two targets take the same options, so nothing else differs. On the runner, an API is verified with the backend DevTools, whose protocol calls are the backend cycle's evidence: the `Configure IronBee` step turns `backend` on and `browser` off after the `ironbee_extra_config` merge, so no setting brings the browser back, and the Playwright cache and the Chromium install are skipped. The local prompt says the application is an API verified by calling it, and asks for requests and responses as evidence instead of screenshots. A deployed API answering 401 or 403 to the reachability check is a warning, not the deployment-protection refusal, and its advice follows the engine: `app_secret_headers` or `verification_context` on the platform, `verification_context` alone on the runner, where the headers do nothing. The fix round's prompt reads the type too.
+
+## An iOS application
+
+`verification_type: ios` is a device type (`DEVICE_TYPES` in `resolve-plan.js`, which a second device type joins without new branches). Its target is `{ kind: 'device', appPath, appId }`, and the CLI call is `ironbee verify run ios --app <app_path> [--app-id <app_id>] --device <udid>`, a fork's claim included. The plan refuses every input of an address target (`ADDRESS_TARGET_INPUTS`) for it, and the device inputs (`DEVICE_TARGET_INPUTS`) for `web` and `api`. The mode is always platform: `auto` resolves to it whatever the repository and the credential, and `local` is refused. `can_fix` is always false, and `fix_unsupported` is true when fixing is on and the run is not a claim, so the report says that fixes are not applied for the type. A fork's run claims with `app_path` in place of a tunnel target and an `app_start_command`.
+
+The steps: `Boot the iOS simulator` runs right after the plan (`ios-simulator.js boot` chooses the simulator from `xcrun simctl list -j`, makes one of the model when the runtime has none, and starts `simctl boot`). `Build the application for the device` runs `app_install_command` and `app_build_command` and starts nothing. `Wait for the iOS simulator` (`simctl bootstatus -b`) runs right before `Run platform verification`, which adds `--device` with the booted udid. `Shut down the iOS simulator` stops one the action booted, before the gate.
 
 ## How It Works (local mode)
 
@@ -57,8 +63,10 @@ action.yml                # Composite action definition — steps only
 ghes/action.yml           # GitHub Enterprise Server entry point, generated from
                           #   action.yml by scripts/build-ghes-action.js
 scripts/
-  resolve-plan.js         # mode, what is verified (web / api), target, port, repo
+  resolve-plan.js         # mode, what is verified (web / api / ios), target, port, repo
                           #   binding, CLI flags, budget floor, and whether a fork's run claims
+  ios-simulator.js        # the simulator an ios run verifies on, from simctl's list: its
+                          #   boot started before the build, and the wait for it after
   github-host.js          # the host of the server URL and its flavor (github_com /
                           #   ghe_com / ghes), for `gh` and the artifact steps
   claim-proof.js          # a fork's claim: the masked proof, and the artifact its hash names
@@ -106,7 +114,7 @@ Grouped by area in `action.yml`, in this order, and the README table mirrors it.
 **Claude auth (one required):** `anthropic_api_key`, `claude_code_oauth_token`
 **Claude Code — install & runtime (local only):** `claude_code_cli_version`, `claude_code_model`, `claude_code_max_turns`, `claude_code_args`
 **What to verify:** `verification_type`, `verification_prompt`, `verification_context`, `verification_apply_fix`
-**App:** `app_install_command`, `app_build_command`, `app_start_command`, `app_url`, `app_port`, `app_wait_seconds`, `app_headers`, `app_secret_headers`
+**App:** `app_install_command`, `app_build_command`, `app_start_command`, `app_url`, `app_port`, `app_wait_seconds`, `app_headers`, `app_secret_headers`, and for `ios` `app_path`, `app_id`, `device_name`
 **GitHub:** `github_token`
 **Options:** `working_directory`, `verbose`
 
