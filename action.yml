@@ -161,8 +161,9 @@ inputs:
       off, and installs no browser. "ios" verifies the iOS application app_path
       names on a simulator of this runner, a macOS one with the Xcode the
       application needs. "android" verifies the Android application app_path
-      names on an emulator of this runner, a Linux one, or on a device already
-      online. Both run on the platform only, and no fix round follows them.
+      names on an emulator of this runner, one it boots on a Linux runner or
+      one already online. Both run on the platform only, and no fix round
+      follows them.
     required: false
     default: 'web'
   verification_prompt:
@@ -302,9 +303,9 @@ inputs:
     description: >-
       For verification_type ios: the simulator, by name (e.g. "iPhone 17 Pro"),
       on the newest iOS runtime of the runner's Xcode that offers it. Empty
-      takes the newest iPhone. For verification_type android: the serial of a
-      device online already (e.g. "emulator-5554"). Empty takes the single one
-      online, or boots an emulator when none is.
+      takes the newest iPhone. For verification_type android: the serial of an
+      emulator online already (e.g. "emulator-5554"). Empty takes the single
+      one online, or boots one when none is.
     required: false
     default: ''
   device_image:
@@ -679,8 +680,8 @@ runs:
 
     # ── An Android application's device ────────────────────────────────
     #
-    # A device already online is used as it is. Otherwise the emulator and its
-    # image are installed, the device is made and its boot started here, and it
+    # An emulator already online is used as it is. Otherwise the emulator and
+    # its image are installed, the device is made and its boot started here, and it
     # is waited for right before the verification, so the CLI installs and the
     # application builds while it boots. The script decides each step.
     - name: Prepare the Android device
@@ -1286,7 +1287,7 @@ runs:
         echo "Started the application (pid $(cat .ironbee/app.pid)); waiting for it happens in the CLI"
 
     # The emulator's boot started before the build, finished here, and the
-    # system given time to settle. A device online already is only waited for.
+    # system given time to settle. An emulator online already is only waited for.
     - name: Wait for the Android device
       if: steps.plan.outputs.verification_type == 'android'
       shell: bash

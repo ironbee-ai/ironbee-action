@@ -127,7 +127,8 @@ jobs:
 ## An Android application
 
 `verification_type: android` verifies an Android application on an emulator of
-the runner, or on a device that is online already. The action builds the
+the runner, one the action boots or one that is online already. A physical
+device is not verified on. The action builds the
 application with `app_build_command`, and the IronBee CLI installs the `.apk`
 that `app_path` names on the device. The platform's agent then drives the
 application through a reverse tunnel, and records it as it does a web
@@ -155,10 +156,13 @@ jobs:
 ```
 
 - **A Linux runner, when the action boots the emulator.** GitHub's Linux image
-  has adb and the Android SDK, and no emulator or system image. When no device
-  is online, a step of the action prepares one:
-  - it lets the runner's user use KVM, takes the SDK's folder for that user,
-    and keeps the device where the emulator looks for it (`ANDROID_AVD_HOME`,
+  has adb and the Android SDK, and no emulator or system image. When no
+  emulator is online, a step of the action prepares one:
+  - it lets the runner's user use KVM and takes the SDK's folder for that user,
+    when they need it, on a GitHub-hosted runner only. A self-hosted runner's
+    system is not changed: the step stops instead, and names what the runner
+    lacks, KVM for its user or an SDK folder it can write into,
+  - it keeps the device where the emulator looks for it (`ANDROID_AVD_HOME`,
     `~/.android/avd` unless the job sets it),
   - on a GitHub-hosted runner it removes toolchains an Android build does not
     use (Haskell and CodeQL), for the room the emulator needs. A self-hosted
@@ -182,10 +186,12 @@ jobs:
   as `system-images;android-35;google_apis;x86_64` is taken as it is. On an image
   with Play Store every device tool works, and the network capture does not,
   because the image forbids root.
-- **A device online already.** When `adb devices` lists one online, the action
-  uses it as it is: it installs, boots and changes nothing, and only waits for
-  its boot to have finished. `device_name` names it by its serial, such as
-  `emulator-5554`, and is needed only when several are online.
+- **An emulator online already.** When `adb devices` lists one online, the
+  action uses it as it is: it installs, boots and changes nothing, and only
+  waits for its boot to have finished. `device_name` names it by its serial,
+  such as `emulator-5554`, and is needed only when several are online. A phone
+  or an `adb connect` address online beside it is passed over, and with no
+  emulator online the action boots one.
 - **The boot overlaps the build.** The emulator's boot starts before
   `app_install_command` and `app_build_command` run, in a step of their own,
   and the action waits for it right before the verification. An emulator the
@@ -797,7 +803,7 @@ For any IronBee CLI setting not exposed as a dedicated input, pass a JSON object
 | `claude_code_max_turns` | No | `100` | Maximum conversation turns for the agent that runs on this runner |
 | `claude_code_args` | No | | Additional Claude Code CLI arguments |
 | **What to verify, and what to do about it** | | | |
-| `verification_type` | No | `web` | `web` verifies a web application in a browser, `api` an API by calling it (HTTP, GraphQL, gRPC, WebSocket). Both modes take either. On this runner `api` turns the backend DevTools on and the browser off, and installs no browser. See [A web application or an API](#a-web-application-or-an-api). `ios` verifies the iOS application `app_path` names on a simulator of a macOS runner, and `android` the Android application on an emulator of a Linux runner or a device online already, on the platform only and with no fix round. See [An iOS application](#an-ios-application) and [An Android application](#an-android-application) |
+| `verification_type` | No | `web` | `web` verifies a web application in a browser, `api` an API by calling it (HTTP, GraphQL, gRPC, WebSocket). Both modes take either. On this runner `api` turns the backend DevTools on and the browser off, and installs no browser. See [A web application or an API](#a-web-application-or-an-api). `ios` verifies the iOS application `app_path` names on a simulator of a macOS runner, and `android` the Android application on an emulator, one the action boots on a Linux runner or one online already, on the platform only and with no fix round. See [An iOS application](#an-ios-application) and [An Android application](#an-android-application) |
 | `verification_prompt` | No | | Additional instructions for the verification agent. Reaches whichever engine runs |
 | `verification_context` | No | | Notes about the environment under test that every run needs, such as how to sign in or what is switched off. Sent beside the prompt in every verification and re-verification, whether the prompt is `verification_prompt`, a comment's or none. Reaches whichever engine runs. See [Notes about the environment](#notes-about-the-environment) |
 | `verification_apply_fix` | No | `true` | Apply fixes for the issues a failing verification reports. Needs an Anthropic credential; without one the run verifies and reports only |
@@ -814,7 +820,7 @@ For any IronBee CLI setting not exposed as a dedicated input, pass a JSON object
 | `app_secret_headers` | No | | Request headers whose values are secret — a deployment-protection bypass, an environment token. Same `Name: value` per line, from a GitHub secret. Encrypted before storage and never read back |
 | `app_path` | No | | With `verification_type: ios` or `android`, the `.app` that `app_build_command` builds for the simulator, or the `.apk` it builds, relative to `working_directory`. It is installed on the device before the job. A pull request from a fork needs it to claim |
 | `app_id` | No | | With `verification_type: ios` or `android`, the application's bundle id or package name. Empty reads it from `app_path`. Given alone, nothing is installed and the device must have the application already |
-| `device_name` | No | | With `verification_type: ios`, the simulator by name, such as `iPhone 17 Pro`, on the newest iOS runtime that offers it. Empty takes the newest iPhone. With `verification_type: android`, the serial of a device online already, such as `emulator-5554`. Empty takes the single one online, or boots an emulator when none is |
+| `device_name` | No | | With `verification_type: ios`, the simulator by name, such as `iPhone 17 Pro`, on the newest iOS runtime that offers it. Empty takes the newest iPhone. With `verification_type: android`, the serial of an emulator online already, such as `emulator-5554`. Empty takes the single one online, or boots one when none is |
 | `device_image` | No | `google_atd` | With `verification_type: android`, the system image of the emulator the action boots when no device is online: a tag on API 34 for the runner's architecture, such as `google_apis` or `google_apis_playstore`, or a whole sdkmanager package, such as `system-images;android-35;google_apis;x86_64` |
 | **GitHub** | | | |
 | `github_token` | No | `github.token` | GitHub token for PR operations |
