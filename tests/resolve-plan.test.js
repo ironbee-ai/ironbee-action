@@ -1054,6 +1054,17 @@ test('floor: an explicit job timeout is what the floor is built from', () => {
   assert.equal(timeoutFloorMinutes({ jobTimeoutMinutes: '30' }), 15 + 30 + 10);
 });
 
+// The emulator's boot (300 s) and settle (420 s) bounds come before the
+// installs, so an Android run's floor has them on top, an iOS run's not.
+test('floor: an Android run adds the emulator\'s wait at its bounds', () => {
+  assert.equal(timeoutFloorMinutes({ jobTimeoutMinutes: '30', deviceMinutes: 12 }), 15 + 30 + 10 + 12);
+  const android = resolvePlan(input({ verificationType: 'android', appUrl: '', appPort: '', appPath: 'app-debug.apk', jobTimeoutMinutes: '30' }));
+  assert.equal(android.ok, true, android.errors.join(' '));
+  assert.equal(android.timeoutFloorMinutes, 15 + 30 + 10 + 12);
+  const ios = resolvePlan(input({ verificationType: 'ios', appUrl: '', appPort: '', appPath: 'build/Textream.app', jobTimeoutMinutes: '30' }));
+  assert.equal(ios.timeoutFloorMinutes, 15 + 30 + 10);
+});
+
 test('floor: a nonsense timeout falls back rather than producing a nonsense floor', () => {
   assert.equal(timeoutFloorMinutes({ jobTimeoutMinutes: '-5' }), 15 + 60 + 10);
 });

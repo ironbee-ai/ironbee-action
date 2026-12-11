@@ -22,6 +22,7 @@ const {
   isEmulator,
   prepare,
   wait,
+  WAIT_BOUND_MINUTES,
 } = require('../scripts/android-emulator.js');
 
 const SCRIPT = path.join(__dirname, '..', 'scripts', 'android-emulator.js');
@@ -146,6 +147,8 @@ test('settle: the guest\'s one-minute load, under 3', () => {
   assert.equal(isSettled(2.99), true);
   assert.equal(isSettled(3), false);
   assert.equal(isSettled(null), false);
+  // The boot's 300 s and the settle's 420 s, which the plan's timeout floor adds.
+  assert.equal(WAIT_BOUND_MINUTES, 12);
 });
 
 // ─── The steps, on a runner the tests stand in for ───────────────────────────

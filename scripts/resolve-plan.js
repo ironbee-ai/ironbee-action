@@ -16,7 +16,7 @@
 
 const fs = require('fs');
 const { githubHost, GITHUB_COM } = require('./github-host');
-const { systemImageError } = require('./android-emulator');
+const { systemImageError, WAIT_BOUND_MINUTES: ANDROID_WAIT_MINUTES } = require('./android-emulator');
 
 /**
  * Hostnames and addresses the platform cannot reach.
@@ -606,10 +606,10 @@ const OVERHEAD_MINUTES = 10;
  * timeout — the printed number was below what the run needed, on exactly the
  * path that needs the most.
  */
-function timeoutFloorMinutes({ jobTimeoutMinutes, verifications }) {
+function timeoutFloorMinutes({ jobTimeoutMinutes, verifications, deviceMinutes }) {
   const job = positiveInt(jobTimeoutMinutes);
   const runs = positiveInt(verifications) ?? 1;
-  return DEFAULT_QUEUE_WAIT_MINUTES + runs * (job === null ? 60 : job) + OVERHEAD_MINUTES;
+  return DEFAULT_QUEUE_WAIT_MINUTES + runs * (job === null ? 60 : job) + OVERHEAD_MINUTES + (positiveInt(deviceMinutes) ?? 0);
 }
 
 // ─── Inputs that describe an agent that is not running ───────────────────────
@@ -1058,9 +1058,13 @@ function resolvePlan(input) {
     needsApp,
     // Two verifications whenever a fix round can run and there is something to
     // restart: the first, then one against the repaired application.
+    // An Android run may wait for an emulator's boot and settle at their
+    // bounds. Whether the action boots one is known only on the runner, so
+    // every Android run counts it.
     timeoutFloorMinutes: timeoutFloorMinutes({
       jobTimeoutMinutes: input.jobTimeoutMinutes,
       verifications: canFix && needsApp ? 2 : 1,
+      deviceMinutes: verificationType === TYPE_ANDROID ? ANDROID_WAIT_MINUTES : 0,
     }),
     // Normalised here and read back as step outputs, rather than compared
     // against `'true'` in each step's own `if:`. The comparison is a third

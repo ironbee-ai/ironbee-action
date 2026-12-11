@@ -74,6 +74,8 @@ const BOOT_WAIT_MS = 300_000;
 const BOOT_POLL_MS = 1_000;
 const SETTLE_WAIT_MS = 420_000;
 const SETTLE_POLL_MS = 5_000;
+/** The most the wait can take before the verification: the boot's bound, then the settle's. */
+const WAIT_BOUND_MINUTES = Math.ceil((BOOT_WAIT_MS + SETTLE_WAIT_MS) / 60_000);
 
 /** `adb devices`' answer as `{ serial, state }` entries, its daemon notes left out. */
 function parseDevices(text) {
@@ -673,6 +675,7 @@ module.exports = {
   wait,
   main,
   DEFAULT_IMAGE_TAG,
+  WAIT_BOUND_MINUTES,
 };
 
 if (require.main === module) {
