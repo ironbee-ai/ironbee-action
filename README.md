@@ -178,14 +178,17 @@ jobs:
   A hosted Linux runner of a private repository has 2 cores and 7 GB of memory.
   On such a runner the emulator's own system processes stop answering for a
   while after a cold boot, and their dialog covers the application. The wait
-  for the system to settle is what keeps it away.
-- **The system image.** `device_image` is `google_atd` by default, the image made
-  for automated tests: no Play Store, and root allowed, which the network
-  capture needs. A tag such as `google_apis` or `google_apis_playstore` is taken
-  on API 34 for the runner's architecture, and a whole sdkmanager package such
-  as `system-images;android-35;google_apis;x86_64` is taken as it is. On an image
-  with Play Store every device tool works, and the network capture does not,
-  because the image forbids root.
+  for the system to settle is what keeps it away. It can take a few minutes
+  there, and after 7 minutes the run goes on with a warning.
+- **The system image.** `device_image` is `google_apis` by default: no Play
+  Store, and root allowed, which the network capture needs. It is not
+  `google_atd`, the image made for automated tests, because that image does not
+  record the screen, and the run's recording would hold almost nothing. A tag
+  such as `google_apis_playstore` is taken on API 34 for the runner's
+  architecture, and a whole sdkmanager package such as
+  `system-images;android-35;google_apis;x86_64` is taken as it is. On an image
+  with Play Store every device tool works and the screen is recorded, and the
+  network capture does not work, because the image forbids root.
 - **An emulator online already.** When `adb devices` lists one online, the
   action uses it as it is: it installs, boots and changes nothing, and only
   waits for its boot to have finished. `device_name` names it by its serial,
@@ -821,7 +824,7 @@ For any IronBee CLI setting not exposed as a dedicated input, pass a JSON object
 | `app_path` | No | | With `verification_type: ios` or `android`, the `.app` that `app_build_command` builds for the simulator, or the `.apk` it builds, relative to `working_directory`. It is installed on the device before the job. A pull request from a fork needs it to claim |
 | `app_id` | No | | With `verification_type: ios` or `android`, the application's bundle id or package name. Empty reads it from `app_path`. Given alone, nothing is installed and the device must have the application already |
 | `device_name` | No | | With `verification_type: ios`, the simulator by name, such as `iPhone 17 Pro`, on the newest iOS runtime that offers it. Empty takes the newest iPhone. With `verification_type: android`, the serial of an emulator online already, such as `emulator-5554`. Empty takes the single one online, or boots one when none is |
-| `device_image` | No | `google_atd` | With `verification_type: android`, the system image of the emulator the action boots when no device is online: a tag on API 34 for the runner's architecture, such as `google_apis` or `google_apis_playstore`, or a whole sdkmanager package, such as `system-images;android-35;google_apis;x86_64` |
+| `device_image` | No | `google_apis` | With `verification_type: android`, the system image of the emulator the action boots when no emulator is online: a tag on API 34 for the runner's architecture, such as `google_apis` or `google_apis_playstore`, or a whole sdkmanager package, such as `system-images;android-35;google_apis;x86_64`. Not `google_atd`, the image made for automated tests, which does not record the screen |
 | **GitHub** | | | |
 | `github_token` | No | `github.token` | GitHub token for PR operations |
 | **Action — general behaviour** | | | |
