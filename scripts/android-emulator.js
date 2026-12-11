@@ -23,7 +23,9 @@ const { spawn, spawnSync } = require('child_process');
 
 const AVD_NAME = 'ironbee';
 const DEVICE_PROFILE = 'pixel_6';
-const DEFAULT_IMAGE_TAG = 'google_atd';
+// Not google_atd, the image made for automated tests: its screen is not
+// recorded, so a run's recording would hold almost nothing.
+const DEFAULT_IMAGE_TAG = 'google_apis';
 const DEFAULT_API_LEVEL = 34;
 const DATA_PARTITION_MB = 2048;
 const MEMORY_MB = 3072;
@@ -70,7 +72,7 @@ const PROBE_TIMEOUT_MS = 30_000;
 const DEVICE_WAIT_MS = 180_000;
 const BOOT_WAIT_MS = 300_000;
 const BOOT_POLL_MS = 1_000;
-const SETTLE_WAIT_MS = 300_000;
+const SETTLE_WAIT_MS = 420_000;
 const SETTLE_POLL_MS = 5_000;
 
 /** `adb devices`' answer as `{ serial, state }` entries, its daemon notes left out. */

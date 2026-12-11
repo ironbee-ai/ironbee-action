@@ -313,12 +313,13 @@ inputs:
   device_image:
     description: >-
       For verification_type android: the system image of the emulator the
-      action boots when no device is online. A tag on API 34 for the runner's
-      architecture (google_atd, the image made for automated tests, or
-      google_apis, google_apis_playstore), or a whole sdkmanager package (e.g.
-      "system-images;android-35;google_apis;x86_64").
+      action boots when no emulator is online. A tag on API 34 for the
+      runner's architecture (google_apis, or google_apis_playstore with Play
+      Store), or a whole sdkmanager package (e.g.
+      "system-images;android-35;google_apis;x86_64"). Not google_atd, the
+      image made for automated tests, whose screen is not recorded.
     required: false
-    default: 'google_atd'
+    default: 'google_apis'
 
   # ── GitHub ─────────────────────────────────────────────────────────
   github_token:

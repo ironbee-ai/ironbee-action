@@ -362,7 +362,7 @@ const DEVICE_TARGET_INPUTS = [
   { name: 'app_path', key: 'appPath', fallback: '', types: DEVICE_TYPES },
   { name: 'app_id', key: 'appId', fallback: '', types: DEVICE_TYPES },
   { name: 'device_name', key: 'deviceName', fallback: '', types: DEVICE_TYPES },
-  { name: 'device_image', key: 'deviceImage', fallback: 'google_atd', types: [TYPE_ANDROID] },
+  { name: 'device_image', key: 'deviceImage', fallback: 'google_apis', types: [TYPE_ANDROID] },
 ];
 
 /**

@@ -29,7 +29,7 @@ const SDK = '/usr/local/lib/android/sdk';
 const ADB = `${SDK}/platform-tools/adb`;
 const SDKMANAGER = `${SDK}/cmdline-tools/latest/bin/sdkmanager`;
 const AVDMANAGER = `${SDK}/cmdline-tools/latest/bin/avdmanager`;
-const IMAGE = 'system-images;android-34;google_atd;x86_64';
+const IMAGE = 'system-images;android-34;google_apis;x86_64';
 
 function listing(...lines) {
   return ['* daemon not running; starting now at tcp:5037', '* daemon started successfully', 'List of devices attached', ...lines, '', '']
@@ -114,7 +114,7 @@ test('image: the runner\'s architecture, from the runner or else from Node', () 
   assert.equal(runnerArch({ RUNNER_ARCH: 'ARM64' }, 'x64'), 'ARM64');
   assert.equal(runnerArch({}, 'x64'), 'X64');
   assert.equal(runnerArch({}, 'arm64'), 'ARM64');
-  assert.equal(packageDir(SDK, IMAGE), `${SDK}/system-images/android-34/google_atd/x86_64`);
+  assert.equal(packageDir(SDK, IMAGE), `${SDK}/system-images/android-34/google_apis/x86_64`);
 });
 
 // ─── The runner and the emulator ─────────────────────────────────────────────
@@ -255,7 +255,7 @@ test('prepare: on a hosted runner with no device, the trial\'s sequence, and the
     unwritable: [SDK],
     kvmOpen: false,
   });
-  const result = captured(() => prepare({ ...HOSTED, DEVICE_NAME: '', DEVICE_IMAGE: 'google_atd' }, sys));
+  const result = captured(() => prepare({ ...HOSTED, DEVICE_NAME: '', DEVICE_IMAGE: '' }, sys));
   assert.equal(result.ok, true, result.printed);
   assert.deepEqual(sys.calls, [
     'adb devices',
@@ -279,7 +279,7 @@ test('prepare: on a hosted runner with no device, the trial\'s sequence, and the
   assert.equal(sys.started[0].logFile, '/home/runner/work/_temp/ironbee-emulator.log');
   assert.equal(result.outputs, `serial=emulator-5554\nbooted=true\nadb_dir=${SDK}/platform-tools\nlog=/home/runner/work/_temp/ironbee-emulator.log\n`);
   assert.match(result.printed, /^Removed \/opt\/ghc, \/opt\/hostedtoolcache\/CodeQL for room: 20\.0 GB free before, 26\.0 GB after$/m);
-  assert.match(result.printed, /^Booting emulator-5554 on system-images;android-34;google_atd;x86_64, with 2 cores and 3072 MB; the build runs meanwhile$/m);
+  assert.match(result.printed, /^Booting emulator-5554 on system-images;android-34;google_apis;x86_64, with 2 cores and 3072 MB; the build runs meanwhile$/m);
 });
 
 test('prepare: an emulator online is used as it is, and nothing is installed, made or changed', () => {
@@ -301,7 +301,7 @@ test('prepare: an emulator online is used as it is, and nothing is installed, ma
 test('prepare: what is there already is not done again, and a self-hosted runner keeps its disk', () => {
   const sys = fakeSystem({
     answers: { 'adb devices': { stdout: listing('emulator-5554\toffline') } },
-    files: [`${SDK}/emulator/emulator`, `${SDK}/system-images/android-34/google_atd/x86_64`, '/opt/ghc'],
+    files: [`${SDK}/emulator/emulator`, `${SDK}/system-images/android-34/google_apis/x86_64`, '/opt/ghc'],
   });
   const result = captured(() => prepare({ ...HOSTED, RUNNER_ENVIRONMENT: 'self-hosted', ANDROID_AVD_HOME: '/data/avd' }, sys));
   assert.equal(result.ok, true, result.printed);
@@ -311,7 +311,7 @@ test('prepare: what is there already is not done again, and a self-hosted runner
   // The offline one holds 5554, so this one is on the next port.
   assert.match(result.outputs, /^serial=emulator-5556$/m);
   assert.match(result.printed, /^adb lists emulator-5554 \(offline\), no emulator online among them: the action boots one of its own$/m);
-  assert.match(result.printed, /^The emulator and system-images;android-34;google_atd;x86_64 are installed already$/m);
+  assert.match(result.printed, /^The emulator and system-images;android-34;google_apis;x86_64 are installed already$/m);
 });
 
 test('prepare: a broken download is tried again, and three broken ones fail the step', () => {
@@ -320,13 +320,13 @@ test('prepare: a broken download is tried again, and three broken ones fail the 
   const result = captured(() => prepare(HOSTED, retried));
   assert.equal(result.ok, true, result.printed);
   assert.equal(retried.calls.filter((call) => call === `sdkmanager emulator ${IMAGE}`).length, 2);
-  assert.match(result.printed, /^The download of the emulator or system-images;android-34;google_atd;x86_64 broke \(Warning: An error occurred/m);
+  assert.match(result.printed, /^The download of the emulator or system-images;android-34;google_apis;x86_64 broke \(Warning: An error occurred/m);
 
   const never = fakeSystem({ answers: { 'adb devices': { stdout: listing() }, 'sdkmanager emulator': broken } });
   const failed = captured(() => prepare(HOSTED, never));
   assert.equal(failed.ok, false);
   assert.equal(never.calls.filter((call) => call === `sdkmanager emulator ${IMAGE}`).length, 3);
-  assert.match(failed.printed, /^::error::could not install the emulator and system-images;android-34;google_atd;x86_64 in 3 tries: Warning: An error occurred/m);
+  assert.match(failed.printed, /^::error::could not install the emulator and system-images;android-34;google_apis;x86_64 in 3 tries: Warning: An error occurred/m);
   assert.deepEqual(never.started, []);
   assert.equal(failed.outputs, '');
 });
@@ -344,7 +344,7 @@ test('prepare: each refusal is named before anything is installed, and writes no
     [{ answers: { 'adb devices': { stdout: listing() } } }, { ...HOSTED, ANDROID_HOME: '' },
       /^::error::no Android emulator is online, and this runner has no Android SDK to boot one with/m],
     [{ answers: { 'adb devices': { stdout: listing() } } }, { ...HOSTED, RUNNER_ARCH: 'ARM' },
-      /^::error::the image tag google_atd has no ABI for this runner's architecture \(ARM\)/m],
+      /^::error::the image tag google_apis has no ABI for this runner's architecture \(ARM\)/m],
   ];
   for (const [system, env, said] of cases) {
     const sys = fakeSystem(system);
@@ -388,7 +388,7 @@ test('prepare: a self-hosted runner\'s system is never changed, and what it lack
   const locked = fakeSystem({ answers: { 'adb devices': { stdout: listing() } }, unwritable: [SDK] });
   const sdk = captured(() => prepare(SELF, locked));
   assert.equal(sdk.ok, false);
-  assert.match(sdk.printed, /^::error::this runner's user cannot write into the Android SDK at \/usr\/local\/lib\/android\/sdk, where sdkmanager installs the emulator and system-images;android-34;google_atd;x86_64, and the action changes no ownership on a self-hosted runner/m);
+  assert.match(sdk.printed, /^::error::this runner's user cannot write into the Android SDK at \/usr\/local\/lib\/android\/sdk, where sdkmanager installs the emulator and system-images;android-34;google_apis;x86_64, and the action changes no ownership on a self-hosted runner/m);
   assert.deepEqual(locked.calls, ['adb devices']);
   assert.equal(sdk.outputs, '');
 
@@ -396,7 +396,7 @@ test('prepare: a self-hosted runner\'s system is never changed, and what it lack
   const ready = fakeSystem({
     answers: { 'adb devices': { stdout: listing() } },
     unwritable: [SDK],
-    files: [`${SDK}/emulator/emulator`, `${SDK}/system-images/android-34/google_atd/x86_64`],
+    files: [`${SDK}/emulator/emulator`, `${SDK}/system-images/android-34/google_apis/x86_64`],
   });
   const kept = captured(() => prepare(SELF, ready));
   assert.equal(kept.ok, true, kept.printed);
@@ -447,8 +447,8 @@ test('wait: a load that never comes down is warned of, and the run goes on', () 
   const sys = fakeSystem({ answers: { 'adb shell getprop sys.boot_completed': { stdout: '1' }, 'adb shell cat /proc/loadavg': { stdout: '9.00 9.00 9.00 1/1 1' } } });
   const result = captured(() => wait(WAIT_ENV, sys));
   assert.equal(result.ok, true);
-  assert.match(result.printed, /^::warning::the emulator's load is still 9 after 300 s: the run goes on, and the system's own dialogs may show in it$/m);
-  assert.equal(sys.calls.filter((call) => call.endsWith('cat /proc/loadavg')).length, 61);
+  assert.match(result.printed, /^::warning::the emulator's load is still 9 after 420 s: the run goes on, and the system's own dialogs may show in it$/m);
+  assert.equal(sys.calls.filter((call) => call.endsWith('cat /proc/loadavg')).length, 85);
 });
 
 test('wait: a device that never comes up or never finishes booting fails, with the emulator\'s log', () => {

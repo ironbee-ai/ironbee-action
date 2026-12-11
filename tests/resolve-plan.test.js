@@ -1680,12 +1680,12 @@ test('type: a web application or an API refuses the device inputs, by name', () 
   assert.equal(resolvePlan(input({ verificationType: 'api', appId: 'com.example.textream' })).ok, false);
   assert.equal(resolvePlan(input({ appPath: '', appId: '', deviceName: '' })).ok, true);
   // The image is Android's alone, and its declared default is no choice.
-  const image = resolvePlan(input({ appPath: 'build/Textream.app', deviceImage: 'google_apis' }));
+  const image = resolvePlan(input({ appPath: 'build/Textream.app', deviceImage: 'google_atd' }));
   assert.deepEqual(image.errors, [
     'these inputs apply to verification_type ios or android only: app_path',
     'these inputs apply to verification_type android only: device_image',
   ]);
-  assert.equal(resolvePlan(input({ deviceImage: 'google_atd' })).ok, true);
+  assert.equal(resolvePlan(input({ deviceImage: 'google_apis' })).ok, true);
 });
 
 // The verification after a fix would need the application built and installed
@@ -1870,12 +1870,12 @@ test('android: device_image takes a tag or a whole sdkmanager package, and names
     const plan = resolvePlan(androidRun({ deviceImage }));
     assert.equal(plan.ok, false, deviceImage);
     assert.deepEqual(plan.errors, [
-      'device_image must be a system image\'s tag, such as google_atd or google_apis_playstore, or a whole sdkmanager package, '
+      'device_image must be a system image\'s tag, such as google_apis or google_apis_playstore, or a whole sdkmanager package, '
       + `such as system-images;android-35;google_apis;x86_64 (got '${deviceImage.trim()}')`,
     ]);
   }
   // An iOS run takes no image.
-  const ios = resolvePlan(input({ verificationType: 'ios', appUrl: '', appPort: '', appPath: 'build/Textream.app', deviceImage: 'google_apis' }));
+  const ios = resolvePlan(input({ verificationType: 'ios', appUrl: '', appPort: '', appPath: 'build/Textream.app', deviceImage: 'google_atd' }));
   assert.deepEqual(ios.errors, ['these inputs apply to verification_type android only: device_image']);
 });
 
@@ -1917,7 +1917,7 @@ test('android: the plan output carries the device target', () => {
       INPUT_IRONBEE_API_KEY: 'ib-key',
       INPUT_VERIFICATION_TYPE: 'android',
       INPUT_APP_PATH: APK,
-      INPUT_DEVICE_IMAGE: 'google_atd',
+      INPUT_DEVICE_IMAGE: 'google_apis',
     },
   });
   assert.equal(result.status, 0, result.stdout);
