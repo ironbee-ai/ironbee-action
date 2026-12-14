@@ -105,6 +105,14 @@ jobs:
   `app_install_command` and `app_build_command` run, in a step of their own, and
   waits for it to finish right before the verification. A simulator the action
   booted is shut down at the end of the job.
+- **The wait for the runner to settle.** A simulator's first boot leaves the
+  system's own first-run work going after the boot has ended. On a small
+  hosted runner (3 cores and 7 GB of memory) the Xcode commands that drive
+  the device then take many seconds instead of one, and a call on the device,
+  such as folding it, is not answered in time. So for a simulator it booted,
+  the action waits until those commands answer quickly again. On a runner at
+  rest that takes about 15 seconds. It can take a few minutes on a busy one,
+  and after 7 minutes the run goes on with a warning.
 - **The application.** `app_path` is the `.app` the build writes for the
   simulator, relative to `working_directory`. `app_id` is its bundle id, read
   from the build when empty. With `app_id` alone nothing is installed, so the

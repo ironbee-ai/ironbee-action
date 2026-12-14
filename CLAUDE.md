@@ -34,7 +34,7 @@ Nothing is written to disk for it; the values live only in those steps' environm
 
 `verification_type: ios` is a device type (`DEVICE_TYPES` in `resolve-plan.js`, which a second device type joins without new branches). Its target is `{ kind: 'device', appPath, appId }`, and the CLI call is `ironbee verify run ios --app <app_path> [--app-id <app_id>] --device <udid>`, a fork's claim included. The plan refuses every input of an address target (`ADDRESS_TARGET_INPUTS`) for it, and the device inputs (`DEVICE_TARGET_INPUTS`) for `web` and `api`. The mode is always platform: `auto` resolves to it whatever the repository and the credential, and `local` is refused. `can_fix` is always false, and `fix_unsupported` is true when fixing is on and the run is not a claim, so the report says that fixes are not applied for the type. A fork's run claims with `app_path` in place of a tunnel target and an `app_start_command`.
 
-The steps: `Boot the iOS simulator` runs right after the plan (`ios-simulator.js boot` chooses the simulator from `xcrun simctl list -j`, makes one of the model when the runtime has none, and starts `simctl boot`). `Build the application for the device` runs `app_install_command` and `app_build_command` and starts nothing. `Wait for the iOS simulator` (`simctl bootstatus -b`) runs right before `Run platform verification`, which adds `--device` with the booted udid. `Shut down the iOS simulator` stops one the action booted, before the gate.
+The steps: `Boot the iOS simulator` runs right after the plan (`ios-simulator.js boot` chooses the simulator from `xcrun simctl list -j`, makes one of the model when the runtime has none, and starts `simctl boot`). `Build the application for the device` runs `app_install_command` and `app_build_command` and starts nothing. `Wait for the iOS simulator` (`simctl bootstatus -b`) runs right before `Run platform verification`, which adds `--device` with the booted udid. For a simulator the action booted, the wait goes on until the runner has settled: the two Xcode commands the CLI's device bridge runs (`simctl spawn` and `devicectl device info displays`) are timed every 5 s, until both took under 2 s three rounds in a row, 420 s at most, then a warning. Only the time is read, not the answer. The plan's timeout floor adds those 7 minutes to every `ios` run. `Shut down the iOS simulator` stops one the action booted, before the gate.
 
 ## An Android application
 
@@ -72,7 +72,8 @@ scripts/
   resolve-plan.js         # mode, what is verified (web / api / ios / android), target, port, repo
                           #   binding, CLI flags, budget floor, and whether a fork's run claims
   ios-simulator.js        # the simulator an ios run verifies on, from simctl's list: its
-                          #   boot started before the build, and the wait for it after
+                          #   boot started before the build, and the wait for it to
+                          #   boot and for the runner to settle after
   android-emulator.js     # the emulator an android run verifies on: one online already, or one
                           #   installed, made and started before the build, and
                           #   the wait for it to boot and settle after

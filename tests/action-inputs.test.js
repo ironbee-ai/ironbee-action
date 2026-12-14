@@ -2432,7 +2432,9 @@ test('action.yml: the simulator boots right after the plan and is waited for rig
   assert.match(STEPS[boot].header, /\n\s+DEVICE_NAME: \$\{\{ inputs\.device_name \}\}$/);
   assert.match(STEPS[boot].script, /\n\s+node "\$\{\{ github\.action_path \}\}\/scripts\/ios-simulator\.js" boot$/);
   assert.match(STEPS[wait].header, /\n\s+if: steps\.plan\.outputs\.verification_type == 'ios'\n/);
-  assert.match(STEPS[wait].header, /\n\s+DEVICE_UDID: \$\{\{ steps\.simulator\.outputs\.udid \}\}$/);
+  // Whether the action booted it decides whether the wait goes on until the runner has settled.
+  assert.match(STEPS[wait].header,
+    /\n\s+DEVICE_UDID: \$\{\{ steps\.simulator\.outputs\.udid \}\}\n\s+DEVICE_BOOTED: \$\{\{ steps\.simulator\.outputs\.booted \}\}$/);
   assert.match(STEPS[wait].script, /\n\s+node "\$\{\{ github\.action_path \}\}\/scripts\/ios-simulator\.js" wait "\$DEVICE_UDID"$/);
   assert.match(STEPS[build].header, /\n\s+if: steps\.plan\.outputs\.target_kind == 'device'\n/);
   // The CLI gets the simulator the boot step chose, or the Android device.

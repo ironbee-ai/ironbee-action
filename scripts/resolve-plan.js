@@ -17,6 +17,7 @@
 const fs = require('fs');
 const { githubHost, GITHUB_COM } = require('./github-host');
 const { systemImageError, WAIT_BOUND_MINUTES: ANDROID_WAIT_MINUTES } = require('./android-emulator');
+const { SETTLE_BOUND_MINUTES: IOS_SETTLE_MINUTES } = require('./ios-simulator');
 
 /**
  * Hostnames and addresses the platform cannot reach.
@@ -244,6 +245,12 @@ const VERIFICATION_TYPES = [TYPE_WEB, TYPE_API, TYPE_IOS, TYPE_ANDROID];
  * platform only and never fixed.
  */
 const DEVICE_TYPES = [TYPE_IOS, TYPE_ANDROID];
+
+/**
+ * The minutes a device's wait can add before the verification, at its bounds:
+ * an emulator's boot and settle, a simulator's settle.
+ */
+const DEVICE_WAIT_MINUTES = { [TYPE_IOS]: IOS_SETTLE_MINUTES, [TYPE_ANDROID]: ANDROID_WAIT_MINUTES };
 
 function isDeviceType(type) {
   return DEVICE_TYPES.includes(type);
@@ -1058,13 +1065,12 @@ function resolvePlan(input) {
     needsApp,
     // Two verifications whenever a fix round can run and there is something to
     // restart: the first, then one against the repaired application.
-    // An Android run may wait for an emulator's boot and settle at their
-    // bounds. Whether the action boots one is known only on the runner, so
-    // every Android run counts it.
+    // A device run may wait for its device at the wait's bounds. Whether the
+    // action boots one is known only on the runner, so every such run counts it.
     timeoutFloorMinutes: timeoutFloorMinutes({
       jobTimeoutMinutes: input.jobTimeoutMinutes,
       verifications: canFix && needsApp ? 2 : 1,
-      deviceMinutes: verificationType === TYPE_ANDROID ? ANDROID_WAIT_MINUTES : 0,
+      deviceMinutes: DEVICE_WAIT_MINUTES[verificationType] ?? 0,
     }),
     // Normalised here and read back as step outputs, rather than compared
     // against `'true'` in each step's own `if:`. The comparison is a third

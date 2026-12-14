@@ -8,11 +8,14 @@
 // through a runner the tests replace, and write the step's outputs.
 //
 //   node ios-simulator.js boot          choose one, make it when needed, start its boot
-//   node ios-simulator.js wait <udid>   wait until that simulator has finished booting
+//   node ios-simulator.js wait <udid>   wait until that simulator has finished booting,
+//                                       and settled when this action booted it
 
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { spawnSync } = require('child_process');
 
 const IOS_RUNTIME_PREFIX = 'com.apple.CoreSimulator.SimRuntime.iOS-';
@@ -24,6 +27,15 @@ const LIST_TIMEOUT_MS = 60_000;
 const CREATE_TIMEOUT_MS = 60_000;
 const BOOT_TIMEOUT_MS = 120_000;
 const WAIT_TIMEOUT_MS = 600_000;
+const SETTLE_WAIT_MS = 420_000;
+const SETTLE_POLL_MS = 5_000;
+const PROBE_TIMEOUT_MS = 10_000;
+// A probe answers in about a second on a runner at rest.
+const SETTLED_PROBE_MS = 2_000;
+// One quick answer comes in the middle of a busy stretch too.
+const SETTLED_ROUNDS = 3;
+/** The most the settle can add before the verification, which the plan's timeout floor counts. */
+const SETTLE_BOUND_MINUTES = Math.ceil(SETTLE_WAIT_MS / 60_000);
 
 function versionParts(version) {
   return String(version).split('.').map((part) => Number(part) || 0);
@@ -290,20 +302,94 @@ function boot(env, run) {
   return true;
 }
 
-/** Waits until the simulator has finished booting. Returns false after printing the error. */
-function wait(udid, run) {
+/** The Xcode commands the CLI's device bridge runs on the runner while a device is driven. */
+function settleProbes(udid, displaysFile) {
+  return [
+    ['simctl', 'spawn', udid, 'launchctl', 'print', 'system'],
+    ['devicectl', 'device', 'info', 'displays', '--device', udid, '--json-output', displaysFile, '--quiet'],
+  ];
+}
+
+/** Whether a round whose slowest probe took `slowestMs` is a quick one. */
+function isQuick(slowestMs) {
+  return slowestMs < SETTLED_PROBE_MS;
+}
+
+function seconds(ms) {
+  return (ms / 1000).toFixed(1);
+}
+
+/**
+ * Waits until the runner answers again. A simulator's first boot leaves the
+ * system's own first-run work going, and on a small runner the bridge's Xcode
+ * commands then take longer than the bridge waits for them. Only how long a
+ * probe takes is read, not what it answers: an Xcode without the command
+ * refuses as fast.
+ */
+function settle(udid, run, clock) {
+  const displaysFile = path.join(os.tmpdir(), `ironbee-settle-${udid}.json`);
+  const started = clock.now();
+  let quickRounds = 0;
+  let slowest = 0;
+  let settled = true;
+  for (;;) {
+    let round = 0;
+    for (const probe of settleProbes(udid, displaysFile)) {
+      const asked = clock.now();
+      run(probe, PROBE_TIMEOUT_MS);
+      round = Math.max(round, clock.now() - asked);
+    }
+    slowest = Math.max(slowest, round);
+    quickRounds = isQuick(round) ? quickRounds + 1 : 0;
+    if (quickRounds >= SETTLED_ROUNDS) {
+      break;
+    }
+    if (clock.now() - started >= SETTLE_WAIT_MS) {
+      settled = false;
+      break;
+    }
+    clock.sleep(SETTLE_POLL_MS);
+  }
+  fs.rmSync(displaysFile, { force: true });
+  return { settled, waitedMs: clock.now() - started, slowestMs: slowest };
+}
+
+const realClock = {
+  now: () => Date.now(),
+  sleep: (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
+};
+
+/**
+ * Waits until the simulator has finished booting, and for one this action
+ * booted until the runner has settled. Returns false after printing the error.
+ */
+function wait(udid, run, { booted = false, clock = realClock } = {}) {
   if (!String(udid || '').trim()) {
     console.log('::error::no simulator to wait for: the step that boots it gave none');
     return false;
   }
-  const started = Date.now();
+  const started = clock.now();
   // `-b` boots it first when it is not booting, so a boot that never started is not waited for forever.
   const status = run(['simctl', 'bootstatus', udid, '-b'], WAIT_TIMEOUT_MS);
   if (status.status !== 0) {
     console.log(`::error::the simulator ${udid} did not finish booting: ${complaint(status)}`);
     return false;
   }
-  console.log(`The simulator ${udid} has booted (waited ${String(Math.round((Date.now() - started) / 1000))} s for it)`);
+  const bootedLine = `The simulator ${udid} has booted (waited ${String(Math.round((clock.now() - started) / 1000))} s for it)`;
+  if (!booted) {
+    console.log(bootedLine);
+    return true;
+  }
+
+  const { settled, waitedMs, slowestMs } = settle(udid, run, clock);
+  if (!settled) {
+    console.log(bootedLine);
+    console.log(`::warning::the runner's Xcode commands still took up to ${seconds(slowestMs)} s after `
+      + `${String(SETTLE_WAIT_MS / 1000)} s: the run goes on, and a call on the device may not answer in time`);
+    return true;
+  }
+  console.log(`${bootedLine} and settled ${String(Math.round(waitedMs / 1000))} s later `
+    + `(its commands took up to ${seconds(slowestMs)} s meanwhile)`);
   return true;
 }
 
@@ -313,13 +399,13 @@ function main(argv, env, run) {
     return boot(env, run);
   }
   if (command === 'wait') {
-    return wait(udid, run);
+    return wait(udid, run, { booted: env.DEVICE_BOOTED === 'true' });
   }
   console.log('::error::usage: ios-simulator.js boot | wait <udid>');
   return false;
 }
 
-module.exports = { chooseSimulator, iosRuntimes, newestIphone, needsBoot, boot, wait, main };
+module.exports = { chooseSimulator, iosRuntimes, newestIphone, needsBoot, isQuick, boot, wait, main, SETTLE_BOUND_MINUTES };
 
 if (require.main === module) {
   if (!main(process.argv.slice(2), process.env, runXcrun)) {

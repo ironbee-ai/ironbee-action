@@ -1055,14 +1055,15 @@ test('floor: an explicit job timeout is what the floor is built from', () => {
 });
 
 // The emulator's boot (300 s) and settle (420 s) bounds come before the
-// installs, so an Android run's floor has them on top, an iOS run's not.
-test('floor: an Android run adds the emulator\'s wait at its bounds', () => {
+// installs, so an Android run's floor has them on top. A simulator's boot
+// overlaps the build, so an iOS run's floor has its settle (420 s) alone.
+test('floor: a device run adds its device\'s wait at its bounds', () => {
   assert.equal(timeoutFloorMinutes({ jobTimeoutMinutes: '30', deviceMinutes: 12 }), 15 + 30 + 10 + 12);
   const android = resolvePlan(input({ verificationType: 'android', appUrl: '', appPort: '', appPath: 'app-debug.apk', jobTimeoutMinutes: '30' }));
   assert.equal(android.ok, true, android.errors.join(' '));
   assert.equal(android.timeoutFloorMinutes, 15 + 30 + 10 + 12);
   const ios = resolvePlan(input({ verificationType: 'ios', appUrl: '', appPort: '', appPath: 'build/Textream.app', jobTimeoutMinutes: '30' }));
-  assert.equal(ios.timeoutFloorMinutes, 15 + 30 + 10);
+  assert.equal(ios.timeoutFloorMinutes, 15 + 30 + 10 + 7);
 });
 
 test('floor: a nonsense timeout falls back rather than producing a nonsense floor', () => {
@@ -1708,7 +1709,8 @@ test('ios: no fix round, whatever the credential, and fixing on is said in the r
   assert.equal(withCredential.canFix, false);
   assert.equal(withCredential.fixUnsupported, true);
   assert.equal(withCredential.fixRefused, false);
-  assert.equal(withCredential.timeoutFloorMinutes, timeoutFloorMinutes({ jobTimeoutMinutes: '', verifications: 1 }));
+  // One verification, and the simulator's settle at its bound.
+  assert.equal(withCredential.timeoutFloorMinutes, timeoutFloorMinutes({ jobTimeoutMinutes: '', verifications: 1, deviceMinutes: 7 }));
 
   // No credential would make it fix, so the missing one is not named.
   const without = resolvePlan(iosRun({ fix: 'true' }));

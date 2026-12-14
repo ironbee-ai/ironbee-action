@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-const { chooseSimulator, needsBoot, boot, wait } = require('../scripts/ios-simulator.js');
+const { chooseSimulator, needsBoot, isQuick, boot, wait, SETTLE_BOUND_MINUTES } = require('../scripts/ios-simulator.js');
 
 const SCRIPT = path.join(__dirname, '..', 'scripts', 'ios-simulator.js');
 
@@ -265,6 +265,105 @@ test('wait: waits for the boot to finish, booting one that never started', () =>
   assert.equal(nothing.ok, false);
   assert.match(nothing.printed, /^::error::no simulator to wait for/m);
   assert.deepEqual(none.calls, []);
+});
+
+// ─── The settle ──────────────────────────────────────────────────────────────
+
+const SPAWN = 'simctl spawn NEW-UDID launchctl print system';
+const DISPLAYS = /^devicectl device info displays --device NEW-UDID --json-output \S+ironbee-settle-NEW-UDID\.json --quiet$/;
+
+/**
+ * An `xcrun` whose every call takes time on a clock that only it and `sleep`
+ * move. `rounds` is what each settle round's two probes take, in ms, the last
+ * round repeated; a probe given as `null` does not answer in time.
+ */
+function timedXcrun(rounds) {
+  const calls = [];
+  let now = 0;
+  let probes = 0;
+  const run = (args, timeoutMs) => {
+    calls.push(args.join(' '));
+    if (args[1] === 'bootstatus') {
+      now += 4_000;
+      return { status: 0, stdout: '', stderr: '', timedOut: false };
+    }
+    const round = rounds[Math.min(Math.floor(probes / 2), rounds.length - 1)];
+    const took = round[probes % 2];
+    probes += 1;
+    now += took === null ? timeoutMs : took;
+    return { status: took === null ? null : 0, stdout: '', stderr: '', timedOut: took === null };
+  };
+  const clock = {
+    now: () => now,
+    sleep: (ms) => {
+      now += ms;
+    },
+  };
+  return { run, calls, clock };
+}
+
+test('settle: a round is quick when its slowest probe took under 2 s', () => {
+  assert.equal(isQuick(0), true);
+  assert.equal(isQuick(1_999), true);
+  assert.equal(isQuick(2_000), false);
+  // The settle's 420 s, which the plan's timeout floor adds.
+  assert.equal(SETTLE_BOUND_MINUTES, 7);
+});
+
+test('wait: one the action booted is waited for until three rounds in a row are quick', () => {
+  // A quick round in a busy stretch does not count: the slow one after it starts the count again.
+  const xcrun = timedXcrun([[1_500, 14_000], [800, 300], [900, null], [400, 300]]);
+  const result = captured(() => wait('NEW-UDID', xcrun.run, { booted: true, clock: xcrun.clock }));
+  assert.equal(result.ok, true);
+  assert.equal(xcrun.calls[0], 'simctl bootstatus NEW-UDID -b');
+  const probes = xcrun.calls.slice(1);
+  assert.equal(probes.length, 12);
+  probes.forEach((call, at) => {
+    if (at % 2 === 0) {
+      assert.equal(call, SPAWN);
+    } else {
+      assert.match(call, DISPLAYS);
+    }
+  });
+  // 15.5 s, 1.1 s, 10.9 s and three rounds of 0.7 s, with five pauses of 5 s between them.
+  assert.equal(result.printed,
+    'The simulator NEW-UDID has booted (waited 4 s for it) and settled 55 s later (its commands took up to 14.0 s meanwhile)');
+});
+
+test('wait: a runner at rest settles in three rounds', () => {
+  const xcrun = timedXcrun([[600, 300]]);
+  const result = captured(() => wait('NEW-UDID', xcrun.run, { booted: true, clock: xcrun.clock }));
+  assert.equal(result.ok, true);
+  assert.equal(xcrun.calls.length, 1 + 6);
+  assert.match(result.printed, /and settled 13 s later \(its commands took up to 0\.6 s meanwhile\)$/);
+});
+
+// What a probe answers is not read: an Xcode without the command refuses as fast.
+test('wait: a probe that fails fast is a quick one', () => {
+  const xcrun = timedXcrun([[600, 300]]);
+  const failing = (args, timeoutMs) => ({ ...xcrun.run(args, timeoutMs), ...(args[0] === 'devicectl' ? { status: 64, stderr: 'unknown subcommand' } : {}) });
+  const result = captured(() => wait('NEW-UDID', failing, { booted: true, clock: xcrun.clock }));
+  assert.equal(result.ok, true);
+  assert.equal(xcrun.calls.length, 1 + 6);
+});
+
+test('wait: a runner still busy after 420 s goes on with a warning', () => {
+  const xcrun = timedXcrun([[1_000, 9_000]]);
+  const result = captured(() => wait('NEW-UDID', xcrun.run, { booted: true, clock: xcrun.clock }));
+  assert.equal(result.ok, true);
+  assert.match(result.printed, /^The simulator NEW-UDID has booted \(waited 4 s for it\)$/m);
+  assert.match(result.printed,
+    /^::warning::the runner's Xcode commands still took up to 9\.0 s after 420 s: the run goes on, and a call on the device may not answer in time$/m);
+  // A round of 10 s and a pause of 5 s, until 420 s have passed.
+  assert.equal(xcrun.calls.length, 1 + 2 * 29);
+});
+
+test('wait: one the action did not boot is not waited for further', () => {
+  const xcrun = timedXcrun([[9_000, 9_000]]);
+  const result = captured(() => wait('NEW-UDID', xcrun.run, { booted: false, clock: xcrun.clock }));
+  assert.equal(result.ok, true);
+  assert.deepEqual(xcrun.calls, ['simctl bootstatus NEW-UDID -b']);
+  assert.equal(result.printed, 'The simulator NEW-UDID has booted (waited 4 s for it)');
 });
 
 // ─── The entry points, as the steps run them ─────────────────────────────────

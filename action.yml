@@ -1302,13 +1302,15 @@ runs:
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         node "${{ github.action_path }}/scripts/android-emulator.js" wait
 
-    # The boot started before the build, finished here. The CLI then finds it booted.
+    # The boot started before the build, finished here. The CLI then finds it
+    # booted. One this action booted is waited for until the runner has settled.
     - name: Wait for the iOS simulator
       if: steps.plan.outputs.verification_type == 'ios'
       shell: bash
       env:
         ACTION_BIN: ${{ steps.node.outputs.path }}
         DEVICE_UDID: ${{ steps.simulator.outputs.udid }}
+        DEVICE_BOOTED: ${{ steps.simulator.outputs.booted }}
       run: |
         export PATH="${ACTION_BIN:+$ACTION_BIN:}$PATH"
         node "${{ github.action_path }}/scripts/ios-simulator.js" wait "$DEVICE_UDID"
