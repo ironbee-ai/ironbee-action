@@ -2563,7 +2563,7 @@ test('report: an iOS job\'s report says that nothing is fixed, and so does the n
   });
   const report = fs.readFileSync(path.join(dir, '.ironbee', 'report.md'), 'utf8');
   assert.match(report, /❌ \*\*FAIL\*\*/);
-  assert.match(report, /^> ℹ️ Fixes are not applied for `ios` verifications: this run verified and reported, and changed nothing\.$/m);
+  assert.match(report, /^> ℹ️ Fixes are not applied for `ios` verifications: this run changed nothing\.$/m);
   assert.match(report, /https:\/\/console\.ironbee\.dev\/sessions\/sess-ios/);
   assert.match(report, /- scrolling stops at the page break/);
 
@@ -2578,7 +2578,7 @@ test('report: an iOS job\'s report says that nothing is fixed, and so does the n
   runPiece('Post the report on the pull request', 'if [ "$PLATFORM_PUBLISHES" = "true" ]; then', '# Updated in place',
     { 'github.action_path': ROOT, 'github.repository': 'ironbee-ai/textream' }, dir,
     { PATH: `${bin}${path.delimiter}${process.env.PATH}`, PLATFORM_PUBLISHES: 'true', FIX_REFUSED: 'true', FIX_UNSUPPORTED_TYPE: 'ios', PR_NUMBER: '7' });
-  assert.equal(fs.readFileSync(posted, 'utf8').trim(), '> ℹ️ Fixes are not applied for `ios` verifications: this run verified and reported, and changed nothing.');
+  assert.equal(fs.readFileSync(posted, 'utf8').trim(), '> ℹ️ Fixes are not applied for `ios` verifications: this run changed nothing.');
 });
 
 /** A step's one-line `if:`. */

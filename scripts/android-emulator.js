@@ -3,8 +3,10 @@
 // The Android emulator an `android` run verifies on: one already online, or
 // one this action makes and starts before the build and waits for after it,
 // so the build runs while the emulator boots. On a GitHub-hosted runner it
-// changes what the emulator needs of the system, and on a self-hosted one it
-// changes nothing and names what is missing.
+// changes what the emulator needs of the system and installs the emulator and
+// the image, and on a self-hosted one it changes and installs nothing and names
+// what is missing. The device it makes is in the job's own temporary folder,
+// where no device of the runner's is and which the runner empties after the job.
 //
 // Which device, which image and the emulator's flags are pure functions of
 // what `adb devices` answers and of the runner, so the test file asks them
@@ -22,6 +24,7 @@ const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 
 const AVD_NAME = 'ironbee';
+const AVD_FOLDER = 'ironbee-avd';
 const DEVICE_PROFILE = 'pixel_6';
 // Not google_atd, the image made for automated tests: its screen is not
 // recorded, so a run's recording would hold almost nothing.
@@ -74,7 +77,7 @@ const BOOT_WAIT_MS = 300_000;
 const BOOT_POLL_MS = 1_000;
 const SETTLE_WAIT_MS = 420_000;
 const SETTLE_POLL_MS = 5_000;
-/** The most the wait can take before the verification: the boot's bound, then the settle's. */
+/** The most the wait can take before the verification: the boot's bound, then the settle's, which every call keeps to. */
 const WAIT_BOUND_MINUTES = Math.ceil((BOOT_WAIT_MS + SETTLE_WAIT_MS) / 60_000);
 
 /** `adb devices`' answer as `{ serial, state }` entries, its daemon notes left out. */
@@ -330,6 +333,8 @@ function ensureKvm(env, sys) {
     [['tee', KVM_RULE_FILE], KVM_RULE],
     [['udevadm', 'control', '--reload-rules'], undefined],
     [['udevadm', 'trigger', '--name-match=kvm'], undefined],
+    // The trigger only queues the change: the rule has taken effect once udev has handled it.
+    [['udevadm', 'settle'], undefined],
   ];
   for (const [args, input] of steps) {
     const result = sys.run('sudo', ['-n', ...args], { timeoutMs: SUDO_TIMEOUT_MS, input });
@@ -337,20 +342,19 @@ function ensureKvm(env, sys) {
       return fail(`could not let this runner's user use /dev/kvm (sudo ${args.join(' ')}): ${complaint(result)}`);
     }
   }
+  if (!sys.accessible(KVM)) {
+    return fail('this runner\'s user still cannot open /dev/kvm after udev\'s rule for it, and the Android emulator needs it: '
+      + 'run on a runner whose udev applies the rule, or start an emulator before the action');
+  }
   console.log('Gave this runner\'s user the use of /dev/kvm');
   return true;
 }
 
-/** Takes the SDK's folder for the runner's user when sdkmanager could not write into it. */
-function takeSdk(sdk, image, env, user, sys) {
+/** Takes the SDK's folder for the runner's user when sdkmanager could not write into it, on a GitHub-hosted runner. */
+function takeSdk(sdk, user, sys) {
   const folders = [sdk, ...['licenses', 'emulator', 'system-images'].map((name) => path.join(sdk, name)).filter(sys.exists)];
   if (folders.every((folder) => sys.writable(folder))) {
     return true;
-  }
-  if (!githubHosted(env)) {
-    return fail(`this runner's user cannot write into the Android SDK at ${sdk}, where sdkmanager installs the emulator `
-      + `and ${image}, and the action changes no ownership on a self-hosted runner: make the SDK writable for the user, `
-      + 'install the two there, or start an emulator before the action');
   }
   const result = sys.run('sudo', ['-n', 'chown', '-R', user, sdk], { timeoutMs: SUDO_TIMEOUT_MS });
   if (result.status !== 0) {
@@ -375,8 +379,16 @@ function freeDisk(env, home, sys) {
   console.log(`Removed ${paths.join(', ')} for room: ${gigabytes(before)} free before, ${gigabytes(sys.freeBytes(home))} after`);
 }
 
-function isInstalled(sdk, image, sys) {
-  return sys.exists(path.join(sdk, 'emulator', 'emulator')) && sys.exists(packageDir(sdk, image));
+/** The sdkmanager packages the emulator needs that the SDK does not have: the emulator itself, and the image. */
+function missingPackages(sdk, image, exists) {
+  const missing = [];
+  if (!exists(path.join(sdk, 'emulator', 'emulator'))) {
+    missing.push('emulator');
+  }
+  if (!exists(packageDir(sdk, image))) {
+    missing.push(image);
+  }
+  return missing;
 }
 
 /** The emulator and the image, with a broken download tried again. */
@@ -402,7 +414,7 @@ function install(sdk, image, toolEnv, sys) {
   return fail(`could not install the emulator and ${image} in ${String(INSTALL_ATTEMPTS)} tries: ${complaint(last)}`);
 }
 
-/** The device, made anew each run, with its data partition set small so it fits the runner's disk. */
+/** The device, made anew in the job's own folder, with its data partition set small so it fits the runner's disk. */
 function createAvd(sdk, image, avdHome, toolEnv, sys) {
   const avdmanager = path.join(sdk, 'cmdline-tools', 'latest', 'bin', 'avdmanager');
   const made = sys.run(avdmanager, ['create', 'avd', '-n', AVD_NAME, '-k', image, '-d', DEVICE_PROFILE, '--force'], {
@@ -466,18 +478,27 @@ function prepare(env, sys) {
   }
 
   const home = String(env.HOME || os.homedir());
-  // Where the emulator looks for the device, given to the tools that make it
-  // too: a device made elsewhere is one the emulator's boot hangs on.
-  const avdHome = String(env.ANDROID_AVD_HOME || '').trim() || path.join(home, '.android', 'avd');
+  // The job's own folder, so no device of the runner's is replaced and none
+  // outlives the job. The emulator is told the same place as the tools that
+  // make the device: a device made elsewhere is one the emulator's boot hangs on.
+  const avdHome = path.join(String(env.RUNNER_TEMP || os.tmpdir()), AVD_FOLDER);
   const toolEnv = { ...env, ANDROID_AVD_HOME: avdHome };
   // The SDK is written only to install, so one that has both needs no write.
-  const installed = isInstalled(sdk, image.package, sys);
-  if (!ensureKvm(env, sys) || (!installed && !takeSdk(sdk, image.package, env, String(env.USER || sys.user()), sys))) {
+  const missing = missingPackages(sdk, image.package, sys.exists);
+  if (!ensureKvm(env, sys)) {
+    return false;
+  }
+  if (missing.length > 0 && !githubHosted(env)) {
+    return fail(`this runner's Android SDK at ${sdk} lacks ${missing.map((pkg) => `"${pkg}"`).join(' and ')}, and the action `
+      + `installs nothing on a self-hosted runner: install ${missing.length > 1 ? 'them' : 'it'} there with sdkmanager, `
+      + 'or start an emulator before the action');
+  }
+  if (missing.length > 0 && !takeSdk(sdk, String(env.USER || sys.user()), sys)) {
     return false;
   }
   sys.mkdir(avdHome);
   freeDisk(env, home, sys);
-  if (installed) {
+  if (missing.length === 0) {
     console.log(`The emulator and ${image.package} are installed already`);
   } else if (!install(sdk, image.package, toolEnv, sys)) {
     return false;
@@ -506,7 +527,8 @@ function prepare(env, sys) {
  * ready for a run: unlocked, the system's error dialogs and the animations
  * off, and waited for until the guest's load has come down, since the
  * system's own processes stop answering on a small runner before that.
- * Returns false after printing the error.
+ * A device that has gone fails the wait at once. Returns false after
+ * printing the error.
  */
 function wait(env, sys) {
   const serial = String(env.DEVICE_SERIAL || '').trim();
@@ -515,25 +537,41 @@ function wait(env, sys) {
   }
   const adb = env.ADB_DIR ? path.join(env.ADB_DIR, 'adb') : 'adb';
   const booted = env.DEVICE_BOOTED === 'true';
-  const shell = (args, timeoutMs) => sys.run(adb, ['-s', serial, ...args], { timeoutMs: timeoutMs || PROBE_TIMEOUT_MS });
+  // Every call gets at most what is left of its stage's bound, so the bounds
+  // the plan's timeout floor counts are the most the wait takes. Never 0, which
+  // would be no timeout at all.
+  const within = (by, timeoutMs) => Math.max(1, Math.min(timeoutMs, by - sys.now()));
+  const shell = (args, by, timeoutMs = PROBE_TIMEOUT_MS) => sys.run(adb, ['-s', serial, ...args], { timeoutMs: within(by, timeoutMs) });
+  // adb lists an emulator until its process has ended, offline or not: one it
+  // no longer lists will not boot or settle.
+  const gone = (by) => {
+    const listed = sys.run(adb, ['devices'], { timeoutMs: within(by, LIST_TIMEOUT_MS) });
+    return listed.status === 0 && !parseDevices(listed.stdout).some((device) => device.serial === serial);
+  };
+  const pause = (ms, by) => sys.sleep(Math.max(0, Math.min(ms, by - sys.now())));
   const failBoot = (message) => {
     printLogTail(sys, booted ? env.EMULATOR_LOG : '');
     return fail(message);
   };
 
   const started = sys.now();
-  const up = shell(['wait-for-device'], DEVICE_WAIT_MS);
+  const bootBy = started + BOOT_WAIT_MS;
+  const up = shell(['wait-for-device'], bootBy, DEVICE_WAIT_MS);
   if (up.status !== 0) {
     return failBoot(`the device ${serial} did not come up: ${complaint(up)}`);
   }
   for (;;) {
-    if (bootCompleted(shell(['shell', 'getprop', 'sys.boot_completed']).stdout)) {
+    const probe = shell(['shell', 'getprop', 'sys.boot_completed'], bootBy);
+    if (bootCompleted(probe.stdout)) {
       break;
     }
-    if (sys.now() - started >= BOOT_WAIT_MS) {
+    if (probe.status !== 0 && gone(bootBy)) {
+      return failBoot(`the device ${serial} went away while it booted: ${complaint(probe)}`);
+    }
+    pause(BOOT_POLL_MS, bootBy);
+    if (sys.now() >= bootBy) {
       return failBoot(`the device ${serial} did not finish booting in ${String(BOOT_WAIT_MS / 1000)} s`);
     }
-    sys.sleep(BOOT_POLL_MS);
   }
   const bootSeconds = Math.round((sys.now() - started) / 1000);
   if (!booted) {
@@ -541,27 +579,32 @@ function wait(env, sys) {
     return true;
   }
 
-  shell(['shell', 'input', 'keyevent', '82']);
+  const settling = sys.now();
+  const settleBy = settling + SETTLE_WAIT_MS;
+  shell(['shell', 'input', 'keyevent', '82'], settleBy);
   for (const [key, value] of ANDROID_SETTINGS) {
-    const set = shell(['shell', 'settings', 'put', 'global', key, value]);
+    const set = shell(['shell', 'settings', 'put', 'global', key, value], settleBy);
     if (set.status !== 0) {
       console.log(`::warning::could not set ${key} to ${value} on ${serial}: ${complaint(set)}`);
     }
   }
 
-  const settling = sys.now();
   let load = null;
   for (;;) {
-    load = loadOf(shell(['shell', 'cat', '/proc/loadavg']).stdout);
+    const probe = shell(['shell', 'cat', '/proc/loadavg'], settleBy);
+    load = loadOf(probe.stdout);
     if (isSettled(load)) {
       break;
     }
-    if (sys.now() - settling >= SETTLE_WAIT_MS) {
+    if (probe.status !== 0 && gone(settleBy)) {
+      return failBoot(`the device ${serial} went away while it settled: ${complaint(probe)}`);
+    }
+    pause(SETTLE_POLL_MS, settleBy);
+    if (sys.now() >= settleBy) {
       console.log(`::warning::the emulator's load is still ${load === null ? 'unknown' : String(load)} after `
         + `${String(SETTLE_WAIT_MS / 1000)} s: the run goes on, and the system's own dialogs may show in it`);
       return true;
     }
-    sys.sleep(SETTLE_POLL_MS);
   }
   console.log(`The emulator ${serial} has booted (waited ${String(bootSeconds)} s for it) and settled `
     + `${String(Math.round((sys.now() - settling) / 1000))} s later (load ${String(load)})`);

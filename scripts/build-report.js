@@ -30,22 +30,23 @@ const { claimRefusalWords, jobUrlOf } = require('./read-job');
 const HEADER = '## <img src="https://ironbee.ai/favicon.png" width="24" height="24"> IronBee Verification Report';
 
 // Under the badge, so the author of the comment is not left waiting for commits.
-const FIX_OFF_NOTE = '> ℹ️ The comment asked for `--fix`, but fixing is off in this workflow: this run verified and reported, and changed nothing.';
+// It says only what is true of a run that verified nothing too.
+const FIX_OFF_NOTE = '> ℹ️ The comment asked for `--fix`, but fixing is off in this workflow: this run changed nothing.';
 
 // Under a `not_applicable` badge, which passes the gate: green must not read as verified.
 const NOT_APPLICABLE_NOTE = '> ℹ️ **Nothing was verified.** The run could not verify anything, so this verdict does not say whether the change works.';
 
 /**
  * Under the badge of a type that has no fix round, where fixing is on: the
- * reader is not left waiting for a fix. '' for a value that is not a type's
- * plain word, which is all the plan ever passes.
+ * reader is not left waiting for a fix, whether a verdict came or not. '' for
+ * a value that is not a type's plain word, which is all the plan ever passes.
  */
 function fixUnsupportedNote(type) {
   const word = String(type == null ? '' : type).trim();
   if (!/^[a-z]+$/.test(word)) {
     return '';
   }
-  return `> ℹ️ Fixes are not applied for \`${word}\` verifications: this run verified and reported, and changed nothing.`;
+  return `> ℹ️ Fixes are not applied for \`${word}\` verifications: this run changed nothing.`;
 }
 
 /** A verdict's `reason`, a list on the platform and a string in a local verdict, as list entries. */

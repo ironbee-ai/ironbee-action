@@ -34,8 +34,8 @@ const PROBE_TIMEOUT_MS = 10_000;
 const SETTLED_PROBE_MS = 2_000;
 // One quick answer comes in the middle of a busy stretch too.
 const SETTLED_ROUNDS = 3;
-/** The most the settle can add before the verification, which the plan's timeout floor counts. */
-const SETTLE_BOUND_MINUTES = Math.ceil(SETTLE_WAIT_MS / 60_000);
+/** The most the wait can take before the verification: the boot's bound, then the settle's, which every probe keeps to. */
+const WAIT_BOUND_MINUTES = Math.ceil((WAIT_TIMEOUT_MS + SETTLE_WAIT_MS) / 60_000);
 
 function versionParts(version) {
   return String(version).split('.').map((part) => Number(part) || 0);
@@ -289,7 +289,10 @@ function boot(env, run) {
   let booted = false;
   if (needsBoot(choice.state)) {
     const started = run(['simctl', 'boot', udid], BOOT_TIMEOUT_MS);
-    if (started.status !== 0 && !/current state: Booted/i.test(started.stderr)) {
+    // Refused because something else has booted it, or is booting it, since the
+    // list: left to that boot, as one listed so is.
+    const current = /current state: (\w+)/i.exec(started.stderr);
+    if (started.status !== 0 && (current === null || needsBoot(current[1]))) {
       console.log(`::error::could not boot the ${choice.name} simulator on ${choice.os} (${udid}): ${complaint(started)}`);
       return false;
     }
@@ -329,26 +332,31 @@ function seconds(ms) {
 function settle(udid, run, clock) {
   const displaysFile = path.join(os.tmpdir(), `ironbee-settle-${udid}.json`);
   const started = clock.now();
+  const by = started + SETTLE_WAIT_MS;
   let quickRounds = 0;
   let slowest = 0;
   let settled = true;
   for (;;) {
     let round = 0;
+    let cut = false;
     for (const probe of settleProbes(udid, displaysFile)) {
       const asked = clock.now();
-      run(probe, PROBE_TIMEOUT_MS);
+      // At most what is left of the settle, so it ends at its bound (never 0,
+      // which would be no timeout). A probe cut short is no quick one.
+      const answer = run(probe, Math.max(1, Math.min(PROBE_TIMEOUT_MS, by - asked)));
       round = Math.max(round, clock.now() - asked);
+      cut = cut || answer.timedOut;
     }
     slowest = Math.max(slowest, round);
-    quickRounds = isQuick(round) ? quickRounds + 1 : 0;
+    quickRounds = isQuick(round) && !cut ? quickRounds + 1 : 0;
     if (quickRounds >= SETTLED_ROUNDS) {
       break;
     }
-    if (clock.now() - started >= SETTLE_WAIT_MS) {
+    clock.sleep(Math.max(0, Math.min(SETTLE_POLL_MS, by - clock.now())));
+    if (clock.now() >= by) {
       settled = false;
       break;
     }
-    clock.sleep(SETTLE_POLL_MS);
   }
   fs.rmSync(displaysFile, { force: true });
   return { settled, waitedMs: clock.now() - started, slowestMs: slowest };
@@ -405,7 +413,7 @@ function main(argv, env, run) {
   return false;
 }
 
-module.exports = { chooseSimulator, iosRuntimes, newestIphone, needsBoot, isQuick, boot, wait, main, SETTLE_BOUND_MINUTES };
+module.exports = { chooseSimulator, iosRuntimes, newestIphone, needsBoot, isQuick, boot, wait, main, WAIT_BOUND_MINUTES };
 
 if (require.main === module) {
   if (!main(process.argv.slice(2), process.env, runXcrun)) {

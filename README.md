@@ -80,7 +80,7 @@ records it as it does a web application.
 jobs:
   verify:
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 105
     steps:
       - uses: actions/checkout@v4
 
@@ -146,7 +146,7 @@ application.
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
 
@@ -166,22 +166,25 @@ jobs:
 - **A Linux runner, when the action boots the emulator.** GitHub's Linux image
   has adb and the Android SDK, and no emulator or system image. When no
   emulator is online, a step of the action prepares one:
-  - it lets the runner's user use KVM and takes the SDK's folder for that user,
-    when they need it, on a GitHub-hosted runner only. A self-hosted runner's
-    system is not changed: the step stops instead, and names what the runner
-    lacks, KVM for its user or an SDK folder it can write into,
-  - it keeps the device where the emulator looks for it (`ANDROID_AVD_HOME`,
-    `~/.android/avd` unless the job sets it),
+  - on a GitHub-hosted runner it lets the runner's user use KVM and takes the
+    SDK's folder for that user, when they need it,
   - on a GitHub-hosted runner it removes toolchains an Android build does not
-    use (Haskell and CodeQL), for the room the emulator needs. A self-hosted
-    runner's disk is left as it is,
-  - it installs the emulator and the system image that `device_image` names,
-    and tries a broken download again,
-  - it creates the device with a 2 GB data partition and boots it with the
+    use (Haskell and CodeQL), for the room the emulator needs,
+  - on a GitHub-hosted runner it installs the emulator and the system image
+    that `device_image` names, and tries a broken download again,
+  - it creates the device in the job's temporary folder (`RUNNER_TEMP`), which
+    the runner empties after the job, so no device of the runner's is
+    replaced. It gives the device a 2 GB data partition and boots it with the
     runner's cores and 3 GB of memory,
   - it turns the animations and the system's error dialogs off, and waits
     until the system has settled, which is when the guest's load has come
-    down, and not only until it has booted.
+    down, and not only until it has booted. An emulator that goes away
+    meanwhile stops the step at once.
+
+  A self-hosted runner is left as it is: its system, its disk and its Android
+  SDK. When it lacks something the step stops and names it: KVM for the
+  runner's user, or the emulator and the system image in its SDK, which
+  `sdkmanager` installs.
 
   A hosted Linux runner of a private repository has 2 cores and 7 GB of memory.
   On such a runner the emulator's own system processes stop answering for a
@@ -598,6 +601,13 @@ jobs:
     timeout-minutes: 90
 ```
 
+The number is the CLI's wait for the verification job to start, the job's own
+timeout (twice when a fix round can run), and a margin for the action's
+installs, its report and a fix round. For `ios` and `android` it adds the wait
+for the device at its bounds, its boot's and its settle's: 17 minutes for a
+simulator and 12 for an emulator. Your application's build is not in it, so add
+the time the build takes.
+
 It cannot check this for you — GitHub exposes a job's own timeout to nothing
 running inside it. When the step is killed mid-run the verification job is
 cancelled and the run reads as a platform failure, which is the one failure mode
@@ -832,7 +842,7 @@ For any IronBee CLI setting not exposed as a dedicated input, pass a JSON object
 | `app_path` | No | | With `verification_type: ios` or `android`, the `.app` that `app_build_command` builds for the simulator, or the `.apk` it builds, relative to `working_directory`. It is installed on the device before the job. A pull request from a fork needs it to claim |
 | `app_id` | No | | With `verification_type: ios` or `android`, the application's bundle id or package name. Empty reads it from `app_path`. Given alone, nothing is installed and the device must have the application already |
 | `device_name` | No | | With `verification_type: ios`, the simulator by name, such as `iPhone 17 Pro`, on the newest iOS runtime that offers it. Empty takes the newest iPhone. With `verification_type: android`, the serial of an emulator online already, such as `emulator-5554`. Empty takes the single one online, or boots one when none is |
-| `device_image` | No | `google_apis` | With `verification_type: android`, the system image of the emulator the action boots when no emulator is online: a tag on API 34 for the runner's architecture, such as `google_apis` or `google_apis_playstore`, or a whole sdkmanager package, such as `system-images;android-35;google_apis;x86_64`. Not `google_atd`, the image made for automated tests, which does not record the screen |
+| `device_image` | No | `google_apis` | With `verification_type: android`, the system image of the emulator the action boots when no emulator is online: a tag on API 34 for the runner's architecture, such as `google_apis` or `google_apis_playstore`, or a whole sdkmanager package, such as `system-images;android-35;google_apis;x86_64`. Not `google_atd`, the image made for automated tests, which does not record the screen. A self-hosted runner's SDK must have it, with the emulator: the action installs nothing there |
 | **GitHub** | | | |
 | `github_token` | No | `github.token` | GitHub token for PR operations |
 | **Action — general behaviour** | | | |

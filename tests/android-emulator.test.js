@@ -157,15 +157,18 @@ test('settle: the guest\'s one-minute load, under 3', () => {
  * A runner: `answers` per command, keyed by the program's base name and its
  * first argument (`adb devices`, `sudo tee`, `sdkmanager emulator`); a list of
  * answers is given out in turn. Every call is noted, and the clock moves only
- * when the step sleeps or a command says it took time.
+ * when the step sleeps or a command says it took time, a command killed at its
+ * timeout taking that long and answering nothing. /dev/kvm opens once udev has
+ * settled, unless `udevWorks` is false.
  */
-function fakeSystem({ answers = {}, files = [], unwritable = [], kvmOpen = true, platform = 'linux', cores = 2, free = [20, 26] } = {}) {
+function fakeSystem({ answers = {}, files = [], unwritable = [], kvmOpen = true, udevWorks = true, platform = 'linux', cores = 2, free = [20, 26] } = {}) {
   const calls = [];
   const appended = [];
   const started = [];
   const made = [];
   const present = new Set([ADB, SDKMANAGER, AVDMANAGER, `${SDK}/emulator`, '/dev/kvm', ...files]);
   let clock = 0;
+  let kvm = kvmOpen;
   const frees = [...free];
   const given = {};
   return {
@@ -197,6 +200,14 @@ function fakeSystem({ answers = {}, files = [], unwritable = [], kvmOpen = true,
       } else if (entry !== undefined) {
         answer = entry;
       }
+      if (base === 'sudo' && args.includes('settle') && udevWorks) {
+        kvm = true;
+      }
+      const limit = options.timeoutMs === undefined ? Infinity : options.timeoutMs;
+      if ((answer.ms || 0) > limit) {
+        clock += limit;
+        return { status: null, stdout: '', stderr: '', timedOut: true };
+      }
       clock += answer.ms || 0;
       return { status: 0, stdout: '', stderr: '', timedOut: false, ...answer };
     },
@@ -205,7 +216,7 @@ function fakeSystem({ answers = {}, files = [], unwritable = [], kvmOpen = true,
       return { error: null };
     },
     exists: (candidate) => present.has(candidate),
-    accessible: (candidate) => candidate !== '/dev/kvm' || kvmOpen,
+    accessible: (candidate) => candidate !== '/dev/kvm' || kvm,
     writable: (candidate) => !unwritable.includes(candidate),
     mkdir: (folder) => made.push(folder),
     append: (file, text) => appended.push([file, text]),
@@ -265,20 +276,21 @@ test('prepare: on a hosted runner with no device, the trial\'s sequence, and the
     `sudo -n tee /etc/udev/rules.d/99-kvm4all.rules <<< ${JSON.stringify('KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"\n')}`,
     'sudo -n udevadm control --reload-rules',
     'sudo -n udevadm trigger --name-match=kvm',
+    'sudo -n udevadm settle',
     `sudo -n chown -R runner ${SDK}`,
     'sudo -n rm -rf /opt/ghc /opt/hostedtoolcache/CodeQL',
     `sdkmanager --licenses <<< ${JSON.stringify('y\n'.repeat(32))}`,
     `sdkmanager emulator ${IMAGE}`,
     `avdmanager create avd -n ironbee -k ${IMAGE} -d pixel_6 --force <<< "no\\n"`,
   ]);
-  assert.deepEqual(sys.made, ['/home/runner/.android/avd']);
-  assert.deepEqual(sys.appended, [['/home/runner/.android/avd/ironbee.avd/config.ini', 'disk.dataPartition.size=2048M\n']]);
+  assert.deepEqual(sys.made, ['/home/runner/work/_temp/ironbee-avd']);
+  assert.deepEqual(sys.appended, [['/home/runner/work/_temp/ironbee-avd/ironbee.avd/config.ini', 'disk.dataPartition.size=2048M\n']]);
   assert.equal(sys.started.length, 1);
   assert.equal(sys.started[0].command, `${SDK}/emulator/emulator`);
   assert.deepEqual(sys.started[0].args.slice(0, 4), ['-avd', 'ironbee', '-port', '5554']);
   assert.equal(sys.started[0].args[sys.started[0].args.indexOf('-cores') + 1], '2');
   // The emulator and avdmanager look for devices in the same place.
-  assert.equal(sys.started[0].env.ANDROID_AVD_HOME, '/home/runner/.android/avd');
+  assert.equal(sys.started[0].env.ANDROID_AVD_HOME, '/home/runner/work/_temp/ironbee-avd');
   assert.equal(sys.started[0].logFile, '/home/runner/work/_temp/ironbee-emulator.log');
   assert.equal(result.outputs, `serial=emulator-5554\nbooted=true\nadb_dir=${SDK}/platform-tools\nlog=/home/runner/work/_temp/ironbee-emulator.log\n`);
   assert.match(result.printed, /^Removed \/opt\/ghc, \/opt\/hostedtoolcache\/CodeQL for room: 20\.0 GB free before, 26\.0 GB after$/m);
@@ -301,7 +313,9 @@ test('prepare: an emulator online is used as it is, and nothing is installed, ma
   assert.equal(named.outputs, 'serial=emulator-5556\nbooted=false\nadb_dir=\nlog=\n');
 });
 
-test('prepare: what is there already is not done again, and a self-hosted runner keeps its disk', () => {
+// The device is made in the job's own folder, never where the runner keeps its
+// own devices, so one of the same name there is not replaced.
+test('prepare: what is there already is not done again, and a self-hosted runner keeps its disk and its devices', () => {
   const sys = fakeSystem({
     answers: { 'adb devices': { stdout: listing('emulator-5554\toffline') } },
     files: [`${SDK}/emulator/emulator`, `${SDK}/system-images/android-34/google_apis/x86_64`, '/opt/ghc'],
@@ -309,8 +323,9 @@ test('prepare: what is there already is not done again, and a self-hosted runner
   const result = captured(() => prepare({ ...HOSTED, RUNNER_ENVIRONMENT: 'self-hosted', ANDROID_AVD_HOME: '/data/avd' }, sys));
   assert.equal(result.ok, true, result.printed);
   assert.deepEqual(sys.calls, ['adb devices', `avdmanager create avd -n ironbee -k ${IMAGE} -d pixel_6 --force <<< "no\\n"`]);
-  assert.deepEqual(sys.made, ['/data/avd']);
-  assert.equal(sys.started[0].env.ANDROID_AVD_HOME, '/data/avd');
+  assert.deepEqual(sys.made, ['/home/runner/work/_temp/ironbee-avd']);
+  assert.equal(sys.started[0].env.ANDROID_AVD_HOME, '/home/runner/work/_temp/ironbee-avd');
+  assert.deepEqual(sys.appended.map(([file]) => file), ['/home/runner/work/_temp/ironbee-avd/ironbee.avd/config.ini']);
   // The offline one holds 5554, so this one is on the next port.
   assert.match(result.outputs, /^serial=emulator-5556$/m);
   assert.match(result.printed, /^adb lists emulator-5554 \(offline\), no emulator online among them: the action boots one of its own$/m);
@@ -371,6 +386,15 @@ test('prepare: a runner without KVM, or one whose sudo refuses, is named', () =>
   assert.equal(denied.ok, false);
   assert.match(denied.printed, /^::error::could not let this runner's user use \/dev\/kvm \(sudo tee \/etc\/udev\/rules\.d\/99-kvm4all\.rules\): sudo: a password is required$/m);
 
+  // A rule udev never applied leaves /dev/kvm closed: named here, not by an emulator that cannot start.
+  const unapplied = fakeSystem({ answers: { 'adb devices': { stdout: listing() } }, kvmOpen: false, udevWorks: false });
+  const stillClosed = captured(() => prepare(HOSTED, unapplied));
+  assert.equal(stillClosed.ok, false);
+  assert.match(stillClosed.printed, /^::error::this runner's user still cannot open \/dev\/kvm after udev's rule for it, and the Android emulator needs it/m);
+  assert.equal(unapplied.calls.at(-1), 'sudo -n udevadm settle');
+  assert.deepEqual(unapplied.started, []);
+  assert.equal(stillClosed.outputs, '');
+
   // Room that could not be made is said, and the boot goes on.
   const rm = fakeSystem({ answers: { 'adb devices': { stdout: listing() }, 'sudo rm': { status: 1, stderr: 'rm: cannot remove' } }, files: ['/opt/ghc'] });
   const kept = captured(() => prepare(HOSTED, rm));
@@ -388,12 +412,19 @@ test('prepare: a self-hosted runner\'s system is never changed, and what it lack
   assert.match(kvm.printed, /^::error::this runner's user cannot open \/dev\/kvm, which the Android emulator needs, and the action changes no system setting on a self-hosted runner: give the user access to \/dev\/kvm, or start an emulator before the action$/m);
   assert.deepEqual(closed.calls, ['adb devices']);
 
-  const locked = fakeSystem({ answers: { 'adb devices': { stdout: listing() } }, unwritable: [SDK] });
-  const sdk = captured(() => prepare(SELF, locked));
-  assert.equal(sdk.ok, false);
-  assert.match(sdk.printed, /^::error::this runner's user cannot write into the Android SDK at \/usr\/local\/lib\/android\/sdk, where sdkmanager installs the emulator and system-images;android-34;google_apis;x86_64, and the action changes no ownership on a self-hosted runner/m);
-  assert.deepEqual(locked.calls, ['adb devices']);
-  assert.equal(sdk.outputs, '');
+  // Nothing is installed there, into an SDK it could write into too: what is missing is named.
+  for (const unwritable of [[SDK], []]) {
+    const lacking = fakeSystem({ answers: { 'adb devices': { stdout: listing() } }, unwritable });
+    const sdk = captured(() => prepare(SELF, lacking));
+    assert.equal(sdk.ok, false);
+    assert.match(sdk.printed, /^::error::this runner's Android SDK at \/usr\/local\/lib\/android\/sdk lacks "emulator" and "system-images;android-34;google_apis;x86_64", and the action installs nothing on a self-hosted runner: install them there with sdkmanager, or start an emulator before the action$/m);
+    assert.deepEqual(lacking.calls, ['adb devices']);
+    assert.deepEqual(lacking.made, []);
+    assert.equal(sdk.outputs, '');
+  }
+  const imageOnly = fakeSystem({ answers: { 'adb devices': { stdout: listing() } }, files: [`${SDK}/emulator/emulator`] });
+  const image = captured(() => prepare(SELF, imageOnly));
+  assert.match(image.printed, /lacks "system-images;android-34;google_apis;x86_64", and the action installs nothing on a self-hosted runner: install it there/m);
 
   // With both installed the SDK is not written, so its owner does not matter.
   const ready = fakeSystem({
@@ -451,7 +482,72 @@ test('wait: a load that never comes down is warned of, and the run goes on', () 
   const result = captured(() => wait(WAIT_ENV, sys));
   assert.equal(result.ok, true);
   assert.match(result.printed, /^::warning::the emulator's load is still 9 after 420 s: the run goes on, and the system's own dialogs may show in it$/m);
-  assert.equal(sys.calls.filter((call) => call.endsWith('cat /proc/loadavg')).length, 85);
+  assert.equal(sys.calls.filter((call) => call.endsWith('cat /proc/loadavg')).length, 84);
+});
+
+// Every call gets at most what is left of its stage's bound, so slow calls
+// end the wait at the bounds the plan's timeout floor counts, not past them.
+test('wait: slow calls never take it past its bounds', () => {
+  const slow = { ms: 29_000 };
+  const late = fakeSystem({
+    answers: {
+      // Booted on the tenth look, 270 s in.
+      'adb shell getprop sys.boot_completed': [...Array(9).fill({ ...slow, stdout: '' }), { stdout: '1' }],
+      'adb shell input keyevent 82': slow,
+      'adb shell settings put global hide_error_dialogs 1': slow,
+      'adb shell settings put global window_animation_scale 0': slow,
+      'adb shell settings put global transition_animation_scale 0': slow,
+      'adb shell settings put global animator_duration_scale 0': slow,
+      'adb shell cat /proc/loadavg': { ...slow, stdout: '9.00 9.00 9.00 1/1 1' },
+      'adb devices': { stdout: listing('emulator-5554\tdevice') },
+    },
+  });
+  const settled = captured(() => wait(WAIT_ENV, late));
+  assert.equal(settled.ok, true, settled.printed);
+  assert.match(settled.printed, /^::warning::the emulator's load is still/m);
+  assert.ok(late.now() <= WAIT_BOUND_MINUTES * 60_000, `${String(late.now())} ms`);
+  assert.equal(late.now(), 270_000 + 420_000);
+
+  const never = fakeSystem({ answers: { 'adb shell getprop sys.boot_completed': { ...slow, stdout: '' } } });
+  const stuck = captured(() => wait(WAIT_ENV, never));
+  assert.equal(stuck.ok, false);
+  assert.match(stuck.printed, /^::error::the device emulator-5554 did not finish booting in 300 s$/m);
+  assert.equal(never.now(), 300_000);
+});
+
+// An emulator whose process ended is no longer listed by adb: nothing is left
+// to wait for, and the step says so at once rather than going on.
+test('wait: a device adb no longer lists fails the wait at once, with the emulator\'s log', () => {
+  const lost = { status: 1, stderr: "adb: device 'emulator-5554' not found" };
+  const settling = fakeSystem({
+    answers: { 'adb shell getprop sys.boot_completed': { stdout: '1' }, 'adb shell cat /proc/loadavg': lost, 'adb devices': { stdout: listing() } },
+  });
+  const settled = captured(() => wait(WAIT_ENV, settling));
+  assert.equal(settled.ok, false);
+  assert.match(settled.printed, /^::error::the device emulator-5554 went away while it settled: adb: device 'emulator-5554' not found$/m);
+  assert.match(settled.printed, /^::group::The end of the emulator's log$/m);
+  assert.equal(settling.calls.filter((call) => call.endsWith('cat /proc/loadavg')).length, 1);
+  assert.ok(settling.now() < 5_000, `${String(settling.now())} ms`);
+
+  const booting = fakeSystem({ answers: { 'adb shell getprop sys.boot_completed': lost, 'adb devices': { stdout: listing() } } });
+  const boot = captured(() => wait(WAIT_ENV, booting));
+  assert.equal(boot.ok, false);
+  assert.match(boot.printed, /^::error::the device emulator-5554 went away while it booted: adb: device 'emulator-5554' not found$/m);
+  assert.equal(booting.calls.filter((call) => call.endsWith('getprop sys.boot_completed')).length, 1);
+
+  // Still listed, offline or busy: a failed look is waited past.
+  const offline = { status: 1, stderr: 'adb: device offline' };
+  const busy = fakeSystem({
+    answers: {
+      'adb shell getprop sys.boot_completed': [offline, { stdout: '1' }],
+      'adb shell cat /proc/loadavg': [offline, { stdout: '2.00 5.00 5.00 1/1 1' }],
+      'adb devices': { stdout: listing('emulator-5554\toffline') },
+    },
+  });
+  const waited = captured(() => wait(WAIT_ENV, busy));
+  assert.equal(waited.ok, true, waited.printed);
+  assert.match(waited.printed, /^The emulator emulator-5554 has booted \(waited 1 s for it\) and settled 5 s later \(load 2\)$/m);
+  assert.equal(busy.calls.filter((call) => call === 'adb devices').length, 2);
 });
 
 test('wait: a device that never comes up or never finishes booting fails, with the emulator\'s log', () => {

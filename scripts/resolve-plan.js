@@ -17,7 +17,7 @@
 const fs = require('fs');
 const { githubHost, GITHUB_COM } = require('./github-host');
 const { systemImageError, WAIT_BOUND_MINUTES: ANDROID_WAIT_MINUTES } = require('./android-emulator');
-const { SETTLE_BOUND_MINUTES: IOS_SETTLE_MINUTES } = require('./ios-simulator');
+const { WAIT_BOUND_MINUTES: IOS_WAIT_MINUTES } = require('./ios-simulator');
 
 /**
  * Hostnames and addresses the platform cannot reach.
@@ -248,9 +248,9 @@ const DEVICE_TYPES = [TYPE_IOS, TYPE_ANDROID];
 
 /**
  * The minutes a device's wait can add before the verification, at its bounds:
- * an emulator's boot and settle, a simulator's settle.
+ * its boot's and its settle's, which every call in the wait keeps to.
  */
-const DEVICE_WAIT_MINUTES = { [TYPE_IOS]: IOS_SETTLE_MINUTES, [TYPE_ANDROID]: ANDROID_WAIT_MINUTES };
+const DEVICE_WAIT_MINUTES = { [TYPE_IOS]: IOS_WAIT_MINUTES, [TYPE_ANDROID]: ANDROID_WAIT_MINUTES };
 
 function isDeviceType(type) {
   return DEVICE_TYPES.includes(type);
@@ -595,7 +595,11 @@ function resolveRepoBinding({ eventName, prNumber, sha, beforeSha, baseUsable, b
 
 /** The CLI's own default, mirrored so the floor is computed from real numbers. */
 const DEFAULT_QUEUE_WAIT_MINUTES = 15;
-/** What a run needs beyond its budgets: installs, the report, the fix round. */
+/**
+ * What a run needs beyond its budgets and a device's wait: the installs (an
+ * emulator's and its image's included), the report, the fix round. A margin,
+ * not a bound: an install takes what the network gives it.
+ */
 const OVERHEAD_MINUTES = 10;
 
 /**

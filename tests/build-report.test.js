@@ -420,7 +420,7 @@ test('fix off: the note alone is the line the report carries', () => {
 
 const { fixUnsupportedNote } = require('../scripts/build-report.js');
 
-const IOS_NOTE = '> ℹ️ Fixes are not applied for `ios` verifications: this run verified and reported, and changed nothing.';
+const IOS_NOTE = '> ℹ️ Fixes are not applied for `ios` verifications: this run changed nothing.';
 
 test('fix unsupported: the type\'s line under the badge, in place of the fix-off one', () => {
   const report = buildPlatformReport(job({ result: { status: 'fail', issues: ['the script does not scroll'] } }), {
@@ -444,6 +444,23 @@ test('fix unsupported: nothing, or anything but a plain word, adds no line', () 
     assert.equal(report.includes('Fixes are not applied'), false, String(value));
   }
   assert.equal(fixUnsupportedNote('ios'), IOS_NOTE);
+});
+
+// A run with no job, or a job with no verdict, verified nothing: the notes say
+// what is true of it too, and are still there for whoever waits for a fix.
+test('fix notes: a run without a verdict is not said to have verified', () => {
+  const reports = [
+    buildPlatformReport(null, { ...OPTIONS, fixUnsupported: 'ios', failureMessage: 'the platform did not answer' }),
+    buildPlatformReport(job({ result: null, error: { type: 'repo_checkout_failed', message: 'repo checkout failed' } }), { ...OPTIONS, fixUnsupported: 'android' }),
+    buildPlatformReport(null, { ...OPTIONS, fixOff: true }),
+  ];
+  for (const report of reports) {
+    assert.match(report, /No verification ran|No verdict/);
+    assert.match(report, /this run changed nothing\.$/m);
+    assert.doesNotMatch(report, /verified and reported/);
+  }
+  assert.ok(reports[1].includes('Fixes are not applied for `android` verifications'));
+  assert.ok(reports[2].includes(FIX_OFF_NOTE));
 });
 
 test('fix unsupported: the command line takes the type, empty meaning none', () => {

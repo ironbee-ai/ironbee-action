@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-const { chooseSimulator, needsBoot, isQuick, boot, wait, SETTLE_BOUND_MINUTES } = require('../scripts/ios-simulator.js');
+const { chooseSimulator, needsBoot, isQuick, boot, wait, WAIT_BOUND_MINUTES } = require('../scripts/ios-simulator.js');
 
 const SCRIPT = path.join(__dirname, '..', 'scripts', 'ios-simulator.js');
 
@@ -213,16 +213,28 @@ test('boot: one already booted is used as it is, and is not shut down at the end
   assert.equal(result.outputs, 'udid=KEPT\nname=iPhone 17\nos=iOS 26.2\nbooted=false\n');
 });
 
-// Booted by someone else between the list and the boot: used, and left running.
-test('boot: a boot refused because it is booted already is no failure', () => {
-  const devices = { [`${RUNTIME}26-2`]: [device('RACE', 'iPhone 17')] };
-  const xcrun = fakeXcrun({
-    list: { stdout: JSON.stringify(listing(devices)) },
-    boot: { status: 149, stderr: 'An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):\nUnable to boot device in current state: Booted\n' },
+// Booted, or being booted, by someone else between the list and the boot: used,
+// and left running, as one listed so is.
+test('boot: a boot refused because it is booted or booting already is no failure', () => {
+  for (const state of ['Booted', 'Booting']) {
+    const devices = { [`${RUNTIME}26-2`]: [device('RACE', 'iPhone 17')] };
+    const xcrun = fakeXcrun({
+      list: { stdout: JSON.stringify(listing(devices)) },
+      boot: { status: 149, stderr: `An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):\nUnable to boot device in current state: ${state}\n` },
+    });
+    const result = captured(() => boot({}, xcrun.run));
+    assert.equal(result.ok, true, state);
+    assert.equal(result.outputs, 'udid=RACE\nname=iPhone 17\nos=iOS 26.2\nbooted=false\n', state);
+  }
+
+  // A state it is still to be booted from is a failure.
+  const shutting = fakeXcrun({
+    list: { stdout: JSON.stringify(listing({ [`${RUNTIME}26-2`]: [device('RACE', 'iPhone 17')] })) },
+    boot: { status: 149, stderr: 'Unable to boot device in current state: Shutting Down\n' },
   });
-  const result = captured(() => boot({}, xcrun.run));
-  assert.equal(result.ok, true);
-  assert.equal(result.outputs, 'udid=RACE\nname=iPhone 17\nos=iOS 26.2\nbooted=false\n');
+  const refused = captured(() => boot({}, shutting.run));
+  assert.equal(refused.ok, false);
+  assert.match(refused.printed, /^::error::could not boot the iPhone 17 simulator on iOS 26\.2 \(RACE\): Unable to boot device in current state: Shutting Down$/m);
 });
 
 test('boot: each failure is named, and writes no output', () => {
@@ -306,8 +318,8 @@ test('settle: a round is quick when its slowest probe took under 2 s', () => {
   assert.equal(isQuick(0), true);
   assert.equal(isQuick(1_999), true);
   assert.equal(isQuick(2_000), false);
-  // The settle's 420 s, which the plan's timeout floor adds.
-  assert.equal(SETTLE_BOUND_MINUTES, 7);
+  // The boot's 600 s and the settle's 420 s, which the plan's timeout floor adds.
+  assert.equal(WAIT_BOUND_MINUTES, 17);
 });
 
 test('wait: one the action booted is waited for until three rounds in a row are quick', () => {
@@ -355,7 +367,28 @@ test('wait: a runner still busy after 420 s goes on with a warning', () => {
   assert.match(result.printed,
     /^::warning::the runner's Xcode commands still took up to 9\.0 s after 420 s: the run goes on, and a call on the device may not answer in time$/m);
   // A round of 10 s and a pause of 5 s, until 420 s have passed.
-  assert.equal(xcrun.calls.length, 1 + 2 * 29);
+  assert.equal(xcrun.calls.length, 1 + 2 * 28);
+});
+
+// Every probe gets at most what is left of the 420 s, so a slow one ends the
+// settle at its bound, which the plan's timeout floor counts, not past it.
+test('wait: slow probes never take the settle past its bound', () => {
+  const xcrun = timedXcrun([[1_000, null]]);
+  const result = captured(() => wait('NEW-UDID', xcrun.run, { booted: true, clock: xcrun.clock }));
+  assert.equal(result.ok, true);
+  assert.match(result.printed, /^::warning::the runner's Xcode commands still took up to 10\.0 s after 420 s/m);
+  // The boot's 4 s, then the settle's 420 s.
+  assert.equal(xcrun.clock.now(), 4_000 + 420_000);
+});
+
+// A probe cut short at the bound took little time, and is still no quick answer.
+test('wait: a probe cut short at the bound is no quick one', () => {
+  // Busy rounds for 408.9 s, two quick ones, and a third whose first probe the bound cuts off after 1.1 s.
+  const xcrun = timedXcrun([...Array(29).fill([9_100, 0]), [0, 0], [0, 0], [null, 0]]);
+  const result = captured(() => wait('NEW-UDID', xcrun.run, { booted: true, clock: xcrun.clock }));
+  assert.equal(result.ok, true);
+  assert.match(result.printed, /^::warning::the runner's Xcode commands still took up to 9\.1 s after 420 s/m);
+  assert.doesNotMatch(result.printed, /settled/);
 });
 
 test('wait: one the action did not boot is not waited for further', () => {
