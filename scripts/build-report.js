@@ -12,13 +12,15 @@
 // Platform: node build-report.js --job <path> --version <v> [--console <url>]
 //   [--job-url <url>] [--earlier-job-url <url>]
 //                                [--failure-code <c>] [--failure-message <m>]
-//                                [--claim-refusal <code>]
+//                                [--claim-refusal <code>] [--fix-unsupported <type>]
 // Either shape takes --fix-off: a comment asked for a fix this workflow does not apply.
+// --fix-unsupported names a verification type that has no fix round, with fixing on: its
+// line replaces the --fix-off one.
 //
 // Outputs markdown to stdout. Two answers besides the report:
 //   node build-report.js --fix-cycle <dir>   `true` when <dir>/sessions holds a fix cycle
 //   node build-report.js --last-verdict <dir>   `<status>|<session id>` of the last verdict there
-//   node build-report.js --fix-off-note      the --fix-off line alone
+//   node build-report.js --fix-off-note [--fix-unsupported <type>]   the line alone
 
 const fs = require('fs');
 const path = require('path');
@@ -28,10 +30,24 @@ const { claimRefusalWords, jobUrlOf } = require('./read-job');
 const HEADER = '## <img src="https://ironbee.ai/favicon.png" width="24" height="24"> IronBee Verification Report';
 
 // Under the badge, so the author of the comment is not left waiting for commits.
-const FIX_OFF_NOTE = '> ℹ️ The comment asked for `--fix`, but fixing is off in this workflow: this run verified and reported, and changed nothing.';
+// It says only what is true of a run that verified nothing too.
+const FIX_OFF_NOTE = '> ℹ️ The comment asked for `--fix`, but fixing is off in this workflow: this run changed nothing.';
 
 // Under a `not_applicable` badge, which passes the gate: green must not read as verified.
 const NOT_APPLICABLE_NOTE = '> ℹ️ **Nothing was verified.** The run could not verify anything, so this verdict does not say whether the change works.';
+
+/**
+ * Under the badge of a type that has no fix round, where fixing is on: the
+ * reader is not left waiting for a fix, whether a verdict came or not. '' for
+ * a value that is not a type's plain word, which is all the plan ever passes.
+ */
+function fixUnsupportedNote(type) {
+  const word = String(type == null ? '' : type).trim();
+  if (!/^[a-z]+$/.test(word)) {
+    return '';
+  }
+  return `> ℹ️ Fixes are not applied for \`${word}\` verifications: this run changed nothing.`;
+}
 
 /** A verdict's `reason`, a list on the platform and a string in a local verdict, as list entries. */
 function reasonsOf(reason) {
@@ -55,7 +71,7 @@ function main() {
     return;
   }
   if (argv[0] === '--fix-off-note') {
-    console.log(FIX_OFF_NOTE);
+    console.log(fixUnsupportedNote(flag(argv, '--fix-unsupported')) || FIX_OFF_NOTE);
     return;
   }
   if (argv[0] === '--job') {
@@ -67,6 +83,7 @@ function main() {
       failureCode: flag(argv, '--failure-code'),
       failureMessage: flag(argv, '--failure-message'),
       claimRefusal: flag(argv, '--claim-refusal'),
+      fixUnsupported: flag(argv, '--fix-unsupported'),
       fixOff,
     }));
     return;
@@ -214,8 +231,10 @@ function buildPlatformReport(job, options) {
     lines.push(NOT_APPLICABLE_NOTE);
     lines.push('');
   }
-  if (opts.fixOff) {
-    lines.push(FIX_OFF_NOTE);
+  // A comment's --fix on such a type is not applied for the type's reason, not the workflow's.
+  const fixNote = fixUnsupportedNote(opts.fixUnsupported) || (opts.fixOff ? FIX_OFF_NOTE : '');
+  if (fixNote !== '') {
+    lines.push(fixNote);
     lines.push('');
   }
 
@@ -527,7 +546,7 @@ function hadFixCycle(cycles) {
 
 module.exports = {
   buildPlatformReport, formatBadge, consoleHost, renderSummary, parseVerdicts, readSessionEvents, hadFixCycle,
-  FIX_OFF_NOTE, NOT_APPLICABLE_NOTE,
+  fixUnsupportedNote, FIX_OFF_NOTE, NOT_APPLICABLE_NOTE,
 };
 
 if (require.main === module) {

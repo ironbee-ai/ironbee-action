@@ -416,6 +416,81 @@ test('fix off: the note alone is the line the report carries', () => {
   assert.equal(runReport(['--fix-off-note']).trim(), FIX_OFF_NOTE);
 });
 
+// ─── A verification type with no fix round ───────────────────────────────────
+
+const { fixUnsupportedNote } = require('../scripts/build-report.js');
+
+const IOS_NOTE = '> ℹ️ Fixes are not applied for `ios` verifications: this run changed nothing.';
+
+test('fix unsupported: the type\'s line under the badge, in place of the fix-off one', () => {
+  const report = buildPlatformReport(job({ result: { status: 'fail', issues: ['the script does not scroll'] } }), {
+    ...OPTIONS,
+    fixUnsupported: 'ios',
+    fixOff: true,
+  });
+  const lines = report.split('\n');
+  const note = lines.indexOf(IOS_NOTE);
+  assert.notEqual(note, -1);
+  assert.ok(note > lines.findIndex((line) => line.includes('**FAIL**')));
+  assert.equal(report.split(IOS_NOTE).length, 2);
+  assert.equal(report.includes('fixing is off in this workflow'), false);
+});
+
+// The plan passes a type's plain word or nothing; anything else is no line.
+test('fix unsupported: nothing, or anything but a plain word, adds no line', () => {
+  for (const value of ['', undefined, null, 'IOS', 'ios`; echo', 'i os']) {
+    assert.equal(fixUnsupportedNote(value), '', String(value));
+    const report = buildPlatformReport(job({ result: { status: 'pass', checks: ['ok'] } }), { ...OPTIONS, fixUnsupported: value });
+    assert.equal(report.includes('Fixes are not applied'), false, String(value));
+  }
+  assert.equal(fixUnsupportedNote('ios'), IOS_NOTE);
+});
+
+// A run with no job, or a job with no verdict, verified nothing: the notes say
+// what is true of it too, and are still there for whoever waits for a fix.
+test('fix notes: a run without a verdict is not said to have verified', () => {
+  const reports = [
+    buildPlatformReport(null, { ...OPTIONS, fixUnsupported: 'ios', failureMessage: 'the platform did not answer' }),
+    buildPlatformReport(job({ result: null, error: { type: 'repo_checkout_failed', message: 'repo checkout failed' } }), { ...OPTIONS, fixUnsupported: 'android' }),
+    buildPlatformReport(null, { ...OPTIONS, fixOff: true }),
+  ];
+  for (const report of reports) {
+    assert.match(report, /No verification ran|No verdict/);
+    assert.match(report, /this run changed nothing\.$/m);
+    assert.doesNotMatch(report, /verified and reported/);
+  }
+  assert.ok(reports[1].includes('Fixes are not applied for `android` verifications'));
+  assert.ok(reports[2].includes(FIX_OFF_NOTE));
+});
+
+test('fix unsupported: the command line takes the type, empty meaning none', () => {
+  const report = runReport(['--job', '/nonexistent/job.json', '--fix-unsupported', 'ios', '--fix-off', '--version', '1.2.3']);
+  assert.ok(report.includes(IOS_NOTE));
+  assert.equal(report.includes('fixing is off in this workflow'), false);
+
+  const none = runReport(['--job', '/nonexistent/job.json', '--fix-unsupported', '', '--fix-off', '--version', '1.2.3']);
+  assert.equal(none.includes('Fixes are not applied'), false);
+  assert.ok(none.includes(FIX_OFF_NOTE));
+
+  assert.equal(runReport(['--fix-off-note', '--fix-unsupported', 'ios']).trim(), IOS_NOTE);
+  assert.equal(runReport(['--fix-off-note', '--fix-unsupported', '']).trim(), FIX_OFF_NOTE);
+});
+
+// An iOS job has no address: the report reads its result, its session and its
+// id, as for any platform job.
+test('an iOS job reports as any platform job', () => {
+  const report = buildPlatformReport(job({
+    input: { type: 'ios', tunnel: {}, app: { id: 'com.example.textream' }, device: { name: 'iPhone 17', os: 'iOS 26.2' } },
+    result: { status: 'fail', summary: 'The script stops scrolling after the first page', issues: ['scrolling stops at the page break'] },
+  }), { ...OPTIONS, fixUnsupported: 'ios' });
+  assert.match(report, /https:\/\/console\.ironbee\.dev\/sessions\/sess-1/);
+  assert.match(report, /❌ \*\*FAIL\*\*/);
+  assert.match(report, /The script stops scrolling after the first page/);
+  assert.match(report, /- scrolling stops at the page break/);
+  assert.match(report, /Job `job-1`/);
+  assert.ok(report.includes(IOS_NOTE));
+});
+
 // ─── A fork's refused claim ──────────────────────────────────────────────────
 
 const { claimRefusalWords } = require('../scripts/read-job.js');

@@ -31,6 +31,8 @@ The verification itself can run in one of two places. Everything after it — th
 
 Off github.com (a GHE.com tenant, a GitHub Enterprise Server) the repository counts as private whatever its visibility: the platform reads it only through the App registered for its host. See [GitHub Enterprise](#github-enterprise).
 
+An iOS or Android application is verified on the platform only, whatever the repository. See [An iOS application](#an-ios-application) and [An Android application](#an-android-application).
+
 ## A web application or an API
 
 `verification_type` says what is verified. `web`, the default, is a web
@@ -65,6 +67,160 @@ runner, and both run in either mode.
   answers `app_secret_headers` says to check that their credentials are valid
   for the API. Plain `app_headers` carry no credentials. On
   this runner the headers do nothing, so say it in `verification_context`.
+
+## An iOS application
+
+`verification_type: ios` verifies an iOS application on a simulator of the
+runner. The action builds the application with `app_build_command`, and the
+IronBee CLI installs the `.app` that `app_path` names on the simulator. The
+platform's agent then drives the application through a reverse tunnel, and
+records it as it does a web application.
+
+```yaml
+jobs:
+  verify:
+    runs-on: macos-15
+    # The floor the action prints at the top of its log, plus the time the build takes.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ironbee-ai/ironbee-action@v1
+        with:
+          ironbee_api_key: ${{ secrets.IRONBEE_API_KEY }}
+          verification_type: ios
+          app_build_command: >-
+            xcodebuild -project MyApp.xcodeproj -scheme MyApp -configuration Debug
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build build
+          app_path: build/Build/Products/Debug-iphonesimulator/MyApp.app
+```
+
+- **A macOS runner with the Xcode the application needs.** The runner's image
+  decides the Xcode, its iOS SDK and the simulators it has, so pick the
+  `runs-on` image the application builds on.
+- **The simulator.** `device_name` names it, such as `iPhone 17 Pro`, and the
+  action takes the newest iOS runtime that offers it. Empty, the default, takes
+  the newest iPhone. A simulator of that model already on the runner is used,
+  and one is made when there is none.
+- **The boot overlaps the build.** The action starts the simulator's boot before
+  `app_install_command` and `app_build_command` run, in a step of their own, and
+  waits for it to finish right before the verification. A simulator the action
+  booted is shut down at the end of the job.
+- **The wait for the runner to settle.** A simulator's first boot leaves the
+  system's own first-run work going after the boot has ended. On a small
+  hosted runner (3 cores and 7 GB of memory) the Xcode commands that drive
+  the device then take many seconds instead of one, and a call on the device,
+  such as folding it, is not answered in time. So for a simulator it booted,
+  the action waits until those commands answer quickly again. On a runner at
+  rest that takes about 15 seconds. It can take a few minutes on a busy one,
+  and after 7 minutes the run goes on with a warning.
+- **The application.** `app_path` is the `.app` the build writes for the
+  simulator, relative to `working_directory`. `app_id` is its bundle id, read
+  from the build when empty. With `app_id` alone nothing is installed, so the
+  simulator must have the application already.
+- **Nothing is started.** `app_start_command`, `app_url`, `app_port`,
+  `app_restart_command`, `app_logs_command`, `app_wait_seconds`, `app_headers`
+  and `app_secret_headers` describe a web application or an API, and a run of
+  this type that sets any of them is refused, naming them.
+- **The platform only.** `auto` verifies on the platform, for a private
+  repository with an Anthropic credential too, and `verification_mode: local`
+  is refused. A private repository needs the IronBee GitHub App, as for any
+  platform run, or `ironbee_bind_repository: false`.
+- **No fix round.** A failed run is reported and nothing is fixed, whatever the
+  credential: the verification after a fix would need the application built
+  and installed again. With `verification_apply_fix` on, the default, the
+  report says that fixes are not applied for this type.
+- **A pull request from a fork** claims the verification when `app_path` is
+  set. See [Pull Requests From Forks](#pull-requests-from-forks).
+
+## An Android application
+
+`verification_type: android` verifies an Android application on an emulator of
+the runner, one the action boots or one that is online already. A physical
+device is not verified on. The action builds the
+application with `app_build_command`, and the IronBee CLI installs the `.apk`
+that `app_path` names on the device. The platform's agent then drives the
+application through a reverse tunnel, and records it as it does a web
+application.
+
+```yaml
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    # The floor the action prints at the top of its log, plus the time the build takes.
+    timeout-minutes: 115
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: ironbee-ai/ironbee-action@v1
+        with:
+          ironbee_api_key: ${{ secrets.IRONBEE_API_KEY }}
+          verification_type: android
+          app_build_command: ./gradlew assembleDebug
+          app_path: app/build/outputs/apk/debug/app-debug.apk
+```
+
+- **A Linux runner, when the action boots the emulator.** GitHub's Linux image
+  has adb and the Android SDK, and no emulator or system image. When no
+  emulator is online, a step of the action prepares one:
+  - on a GitHub-hosted runner it lets the runner's user use KVM and takes the
+    SDK's folder for that user, when they need it,
+  - on a GitHub-hosted runner it removes toolchains an Android build does not
+    use (Haskell and CodeQL), for the room the emulator needs,
+  - on a GitHub-hosted runner it installs the emulator and the system image
+    that `device_image` names, and tries a broken download again,
+  - it creates the device in the job's temporary folder (`RUNNER_TEMP`), which
+    the runner empties after the job, so no device of the runner's is
+    replaced. It gives the device a 2 GB data partition and boots it with the
+    runner's cores and 3 GB of memory,
+  - it turns the animations and the system's error dialogs off, and waits
+    until the system has settled, which is when the guest's load has come
+    down, and not only until it has booted. An emulator that goes away
+    meanwhile stops the step at once.
+
+  A self-hosted runner is left as it is: its system, its disk and its Android
+  SDK. When it lacks something the step stops and names it: KVM for the
+  runner's user, or the emulator and the system image in its SDK, which
+  `sdkmanager` installs.
+
+  A hosted Linux runner of a private repository has 2 cores and 7 GB of memory.
+  On such a runner the emulator's own system processes stop answering for a
+  while after a cold boot, and their dialog covers the application. The wait
+  for the system to settle is what keeps it away. It can take a few minutes
+  there, and after 7 minutes the run goes on with a warning.
+- **The system image.** `device_image` is `google_apis` by default: no Play
+  Store, and root allowed, which the network capture needs. It is not
+  `google_atd`, the image made for automated tests, because that image does not
+  record the screen, and the run's recording would hold almost nothing. A tag
+  such as `google_apis_playstore` is taken on API 34 for the runner's
+  architecture, and a whole sdkmanager package such as
+  `system-images;android-35;google_apis;x86_64` is taken as it is. On an image
+  with Play Store every device tool works and the screen is recorded, and the
+  network capture does not work, because the image forbids root.
+- **An emulator online already.** When `adb devices` lists one online, the
+  action uses it as it is: it installs, boots and changes nothing, and only
+  waits for its boot to have finished. `device_name` names it by its serial,
+  such as `emulator-5554`, and is needed only when several are online. A phone
+  or an `adb connect` address online beside it is passed over, and with no
+  emulator online the action boots one.
+- **The boot overlaps the build.** The emulator's boot starts before
+  `app_install_command` and `app_build_command` run, in a step of their own,
+  and the action waits for it right before the verification. An emulator the
+  action started is shut down at the end of the job.
+- **The application.** `app_path` is the `.apk` the build writes, relative to
+  `working_directory`. `app_id` is its package name, read from the `.apk` when
+  empty. With `app_id` alone nothing is installed, so the device must have the
+  application already.
+- **The rest is as for iOS.** Nothing is started, and a run of this type that
+  sets an input of a web application or an API is refused, naming it. It runs on
+  the platform only, `verification_mode: local` is refused, and no fix round
+  follows a failed run. A pull request from a fork claims the verification when
+  `app_path` is set.
 
 ## What a run does
 
@@ -309,7 +465,9 @@ A fork's run claims when all of these hold:
   usual `${{ secrets.IRONBEE_API_KEY }}` is fine.
 - The run is on github.com.
 - `app_start_command` starts the application on the runner, with `app_port` or
-  a localhost `app_url`, and IronBee reaches it through the tunnel.
+  a localhost `app_url`, and IronBee reaches it through the tunnel. With
+  `verification_type: ios` or `android`, `app_path` names the application the
+  run builds instead.
 - `verification_mode` is `auto` or `platform`.
 
 Any other fork run is refused, and the error says what is missing.
@@ -444,6 +602,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
 ```
+
+The number is the CLI's wait for the verification job to start, the job's own
+timeout (twice when a fix round can run), and a margin for the action's
+installs, its report and a fix round. For `ios` and `android` it adds the wait
+for the device at its bounds, its boot's and its settle's: 17 minutes for a
+simulator and 12 for an emulator. Your application's build is not in it, so add
+the time the build takes.
 
 It cannot check this for you — GitHub exposes a job's own timeout to nothing
 running inside it. When the step is killed mid-run the verification job is
@@ -661,13 +826,13 @@ For any IronBee CLI setting not exposed as a dedicated input, pass a JSON object
 | `claude_code_max_turns` | No | `100` | Maximum conversation turns for the agent that runs on this runner |
 | `claude_code_args` | No | | Additional Claude Code CLI arguments |
 | **What to verify, and what to do about it** | | | |
-| `verification_type` | No | `web` | `web` verifies a web application in a browser, `api` an API by calling it (HTTP, GraphQL, gRPC, WebSocket). Both modes take either. On this runner `api` turns the backend DevTools on and the browser off, and installs no browser. See [A web application or an API](#a-web-application-or-an-api) |
+| `verification_type` | No | `web` | `web` verifies a web application in a browser, `api` an API by calling it (HTTP, GraphQL, gRPC, WebSocket). Both modes take either. On this runner `api` turns the backend DevTools on and the browser off, and installs no browser. See [A web application or an API](#a-web-application-or-an-api). `ios` verifies the iOS application `app_path` names on a simulator of a macOS runner, and `android` the Android application on an emulator, one the action boots on a Linux runner or one online already, on the platform only and with no fix round. See [An iOS application](#an-ios-application) and [An Android application](#an-android-application) |
 | `verification_prompt` | No | | Additional instructions for the verification agent. Reaches whichever engine runs |
 | `verification_context` | No | | Notes about the environment under test that every run needs, such as how to sign in or what is switched off. Sent beside the prompt in every verification and re-verification, whether the prompt is `verification_prompt`, a comment's or none. Reaches whichever engine runs. See [Notes about the environment](#notes-about-the-environment) |
 | `verification_apply_fix` | No | `true` | Apply fixes for the issues a failing verification reports. Needs an Anthropic credential; without one the run verifies and reports only |
 | **Application under test** | | | |
 | `app_install_command` | No | | Command to install dependencies |
-| `app_build_command` | No | | Command to build the application |
+| `app_build_command` | No | | Command to build the application. With `verification_type: ios` or `android` it builds the `.app` or the `.apk` that `app_path` names, in a step of its own while the device boots |
 | `app_start_command` | No | | Command to start the application. It runs with `IRONBEE_COLLECTOR_URL` and `IRONBEE_API_KEY` in its environment, the collector of this run's stage, for the application's own telemetry |
 | `app_url` | No | | Application URL for verification. A **routable** URL is verified as a deployment; a `localhost` one means the application runs on this runner and is reached through a reverse tunnel |
 | `app_port` | No | | Local port the application listens on, for a tunnelled target. Required when `app_start_command` is set without an `app_url`, or when `app_url` points at localhost without a port. No default — a guessed port tunnels to nothing. The port in `app_url` wins when both name one |
@@ -676,6 +841,10 @@ For any IronBee CLI setting not exposed as a dedicated input, pass a JSON object
 | `app_wait_seconds` | No | | How long to wait for the local application to accept connections. Empty uses the CLI default (60s). When the process `app_start_command` started exits with an error status before then (a build inside it failed, the server crashed at boot, a wrong command) and the port stays closed a few seconds after, the run stops waiting and fails, with the last lines of `app.log` in the job log. One that exits with 0, having handed the application off (`docker compose up -d`, a process manager), is waited for as before |
 | `app_headers` | No | | Request headers for a deployed URL, one `Name: value` per line. **Non-secret values only** — they are stored in the clear and readable by anyone with any of the account's credentials |
 | `app_secret_headers` | No | | Request headers whose values are secret — a deployment-protection bypass, an environment token. Same `Name: value` per line, from a GitHub secret. Encrypted before storage and never read back |
+| `app_path` | No | | With `verification_type: ios` or `android`, the `.app` that `app_build_command` builds for the simulator, or the `.apk` it builds, relative to `working_directory`. It is installed on the device before the job. A pull request from a fork needs it to claim |
+| `app_id` | No | | With `verification_type: ios` or `android`, the application's bundle id or package name. Empty reads it from `app_path`. Given alone, nothing is installed and the device must have the application already |
+| `device_name` | No | | With `verification_type: ios`, the simulator by name, such as `iPhone 17 Pro`, on the newest iOS runtime that offers it. Empty takes the newest iPhone. With `verification_type: android`, the serial of an emulator online already, such as `emulator-5554`. Empty takes the single one online, or boots one when none is |
+| `device_image` | No | `google_apis` | With `verification_type: android`, the system image of the emulator the action boots when no emulator is online: a tag on API 34 for the runner's architecture, such as `google_apis` or `google_apis_playstore`, or a whole sdkmanager package, such as `system-images;android-35;google_apis;x86_64`. Not `google_atd`, the image made for automated tests, which does not record the screen. A self-hosted runner's SDK must have it, with the emulator: the action installs nothing there |
 | **GitHub** | | | |
 | `github_token` | No | `github.token` | GitHub token for PR operations |
 | **Action — general behaviour** | | | |
@@ -718,6 +887,7 @@ nobody validates is a setting that silently did not apply.
 
 - **PR trigger** — fixes are committed and pushed to the PR branch
 - **Push / Manual / Scheduled** — fixes go to a new branch and a PR is opened
+- **`verification_type: ios` or `android`** — nothing is fixed, and the report says so (see [An iOS application](#an-ios-application))
 
 The action performs the commit and the push itself. The agent only edits files.
 Only what a fix changed is committed. In platform mode the install and the build
