@@ -80,7 +80,7 @@ records it as it does a web application.
 jobs:
   verify:
     runs-on: macos-15
-    # The floor the action prints (102 here) plus the time the build takes.
+    # The floor the action prints at the top of its log, plus the time the build takes.
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -147,7 +147,7 @@ application.
 jobs:
   verify:
     runs-on: ubuntu-latest
-    # The floor the action prints (97 here) plus the time the build takes.
+    # The floor the action prints at the top of its log, plus the time the build takes.
     timeout-minutes: 115
     steps:
       - uses: actions/checkout@v4
