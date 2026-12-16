@@ -114,6 +114,18 @@ jobs:
   the action waits until those commands answer quickly again. On a runner at
   rest that takes about 15 seconds. It can take a few minutes on a busy one,
   and after 7 minutes the run goes on with a warning.
+- **A quieter simulator.** A simulator keeps services running that a
+  verification does not use: search and indexing, Siri, suggestions and
+  on-device models, media analysis, reports, content downloads. On a small
+  hosted runner they hold the processors for as long as the simulator is up,
+  and the run and its recording are slower for it. For a simulator it booted,
+  the action stops them until the simulator's next boot. Nothing your
+  application may call is stopped: not push, iCloud, accounts, the calendar,
+  reminders, Health, Home, Wallet, the stores, location or background tasks.
+  A workflow that verifies Siri or Spotlight itself sets
+  `IRONBEE_KEEP_SIMULATOR_SERVICES: true` in its `env`, and they are left
+  running. On a GitHub-hosted runner the action also turns the runner's own
+  Spotlight indexing off. A self-hosted runner's setting is never changed.
 - **The application.** `app_path` is the `.app` the build writes for the
   simulator, relative to `working_directory`. `app_id` is its bundle id, read
   from the build when empty. With `app_id` alone nothing is installed, so the
