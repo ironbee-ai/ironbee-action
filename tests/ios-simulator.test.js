@@ -8,7 +8,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const {
-  chooseSimulator, needsBoot, isQuick, servicesToQuiet, boot, wait, main, WAIT_BOUND_MINUTES,
+  chooseSimulator, needsBoot, isQuick, servicesToQuiet, quietSimulator, boot, wait, main, WAIT_BOUND_MINUTES,
 } = require('../scripts/ios-simulator.js');
 
 const SCRIPT = path.join(__dirname, '..', 'scripts', 'ios-simulator.js');
@@ -419,24 +419,37 @@ const SERVICES = [
 ].join('\n');
 
 const STOPPED = ['com.apple.searchd', 'com.apple.assistantd', 'com.apple.mediaanalysisd'];
+const BOOTED = 'simctl bootstatus NEW-UDID';
 const LIST_SERVICES = 'simctl spawn NEW-UDID launchctl list';
-const STOP_SERVICES = `simctl spawn NEW-UDID /bin/sh -c for label in "$@"; do launchctl remove "$label"; done sh ${STOPPED.join(' ')}`;
+const STOP_SERVICES = 'xargs -P 4 -n 1 xcrun simctl spawn NEW-UDID launchctl remove';
+const SPOTLIGHT_OFF = 'sudo -n mdutil -a -i off';
+const STILL = { now: () => 0, sleep: () => {} };
 
-/** A runner at rest, whose `launchctl list` answers `listed` and whose stop answers `stop`. */
-function quietXcrun(listed, stop = {}) {
-  const calls = [];
-  let now = 0;
-  const run = (args) => {
-    calls.push(args.join(' '));
-    now += 1_000;
-    const ok = { status: 0, stdout: '', stderr: '', timedOut: false };
-    if (args[1] === 'spawn' && args[4] === 'list') {
-      return { ...ok, ...listed };
-    }
-    return args[3] === '/bin/sh' ? { ...ok, ...stop } : ok;
+/** A stand-in for the runner's own commands: what is run, what is started, and what the run was given. */
+function fakeHost({ stop = {}, start = { error: null } } = {}) {
+  const ran = [];
+  const started = [];
+  const inputs = [];
+  return {
+    ran,
+    started,
+    inputs,
+    run(command, args, { input } = {}) {
+      ran.push([command, ...args].join(' '));
+      inputs.push(input);
+      return { status: 0, stdout: '', stderr: '', timedOut: false, ...stop };
+    },
+    start(command, args, logFile) {
+      started.push({ command: [command, ...args].join(' '), logFile });
+      return start;
+    },
   };
-  const clock = { now: () => now, sleep: (ms) => { now += ms; } };
-  return { run, calls, clock };
+}
+
+function quieted(answers, host) {
+  const xcrun = fakeXcrun(answers);
+  const result = captured(() => quietSimulator('NEW-UDID', xcrun.run, host, STILL));
+  return { ...result, calls: xcrun.calls };
 }
 
 test('quiet: only the services a verification does not use are named, each once, and none an application may call', () => {
@@ -445,80 +458,103 @@ test('quiet: only the services a verification does not use are named, each once,
   assert.deepEqual(servicesToQuiet(undefined), []);
 });
 
-test('quiet: a simulator the action booted has them stopped in one spawn, before the settle', () => {
-  const xcrun = quietXcrun({ stdout: SERVICES });
-  const result = captured(() => wait('NEW-UDID', xcrun.run, { booted: true, quiet: true, clock: xcrun.clock }));
-  assert.equal(result.ok, true);
-  assert.deepEqual(xcrun.calls.slice(0, 4), ['simctl bootstatus NEW-UDID -b', LIST_SERVICES, STOP_SERVICES, SPAWN]);
-  assert.match(result.printed, /^Stopped 3 of the simulator's background services that a verification does not use /m);
-  assert.match(result.printed, /IRONBEE_KEEP_SIMULATOR_SERVICES=true keeps them$/m);
-  // The stopping is in the settle's time: its two calls of a second each, then three rounds of 2 s, 5 s apart.
-  assert.match(result.printed, / and settled 18 s later /);
+test('quiet: once the simulator has booted its services are stopped, a few at a time', () => {
+  const host = fakeHost();
+  const result = quieted({ spawn: { stdout: SERVICES } }, host);
+  assert.deepEqual(result.calls, [BOOTED, LIST_SERVICES]);
+  assert.deepEqual(host.ran, [STOP_SERVICES]);
+  assert.deepEqual(host.inputs, [`${STOPPED.join('\n')}\n`]);
+  assert.equal(result.printed, 'Stopped 3 of the simulator\'s background services that a verification does not use, in 0 s');
 });
 
-test('quiet: one the action did not boot is left as it is, and so is one whose workflow keeps its services', () => {
-  const kept = quietXcrun({ stdout: SERVICES });
-  captured(() => wait('NEW-UDID', kept.run, { booted: false, quiet: true, clock: kept.clock }));
-  assert.deepEqual(kept.calls, ['simctl bootstatus NEW-UDID -b']);
+test('quiet: a boot, a list or a stop that fails is said, and nothing more is done', () => {
+  const unbooted = fakeHost();
+  const first = quieted({ bootstatus: { status: 1, stderr: 'Device failed to boot\n' } }, unbooted);
+  assert.equal(first.printed, 'The simulator\'s background services stay running: it did not finish booting: Device failed to boot');
+  assert.deepEqual(first.calls, [BOOTED]);
+  assert.deepEqual(unbooted.ran, []);
 
-  const asked = quietXcrun({ stdout: SERVICES });
-  captured(() => wait('NEW-UDID', asked.run, { booted: true, quiet: false, clock: asked.clock }));
-  assert.equal(asked.calls.includes(LIST_SERVICES), false);
+  const unlisted = fakeHost();
+  const second = quieted({ spawn: { status: 1, stderr: 'no such process\n' } }, unlisted);
+  assert.equal(second.printed, 'The simulator\'s background services stay running: launchctl list said no such process');
+  assert.deepEqual(unlisted.ran, []);
 
-  const calls = [];
-  const run = (args) => {
-    calls.push(args.join(' '));
-    return { status: 0, stdout: args[4] === 'list' ? SERVICES : '', stderr: '', timedOut: false };
-  };
-  assert.equal(captured(() => main(['wait', 'NEW-UDID'], { DEVICE_BOOTED: 'true', IRONBEE_KEEP_SIMULATOR_SERVICES: 'true' }, run)).ok, true);
-  assert.equal(calls.includes(LIST_SERVICES), false);
-  calls.length = 0;
-  assert.equal(captured(() => main(['wait', 'NEW-UDID'], { DEVICE_BOOTED: 'true' }, run)).ok, true);
-  assert.deepEqual(calls.slice(1, 3), [LIST_SERVICES, STOP_SERVICES]);
+  const none = fakeHost();
+  const third = quieted({ spawn: { stdout: 'PID\tStatus\tLabel\n-\t0\tcom.apple.apsd\n' } }, none);
+  assert.equal(third.printed, 'The simulator\'s background services stay running: it has none of those a verification does not use');
+  assert.deepEqual(none.ran, []);
+
+  const unstopped = fakeHost({ stop: { status: 123, stderr: 'Could not find service\n' } });
+  const fourth = quieted({ spawn: { stdout: SERVICES } }, unstopped);
+  assert.equal(fourth.printed, 'Not all 3 of the simulator\'s background services that a verification does not use were stopped, '
+    + 'in 0 s: Could not find service');
 });
 
-test('quiet: a list or a stop that fails is said, and the run goes on', () => {
-  const unlisted = quietXcrun({ status: 1, stderr: 'no such process\n' });
-  const first = captured(() => wait('NEW-UDID', unlisted.run, { booted: true, quiet: true, clock: unlisted.clock }));
-  assert.equal(first.ok, true);
-  assert.match(first.printed, /^The simulator's background services stay running: launchctl list said no such process$/m);
-  assert.equal(unlisted.calls.includes(STOP_SERVICES), false);
-
-  const unstopped = quietXcrun({ stdout: SERVICES }, { status: null, timedOut: true });
-  const second = captured(() => wait('NEW-UDID', unstopped.run, { booted: true, quiet: true, clock: unstopped.clock }));
-  assert.equal(second.ok, true);
-  assert.match(second.printed, /^The simulator's background services stay running: it did not answer in time$/m);
-
-  const none = quietXcrun({ stdout: 'PID\tStatus\tLabel\n-\t0\tcom.apple.apsd\n' });
-  const third = captured(() => wait('NEW-UDID', none.run, { booted: true, quiet: true, clock: none.clock }));
-  assert.equal(none.calls.includes(STOP_SERVICES), false);
-  assert.doesNotMatch(third.printed, /background services/);
-});
-
-test('quiet: Spotlight indexing is turned off on a GitHub-hosted runner only', () => {
-  const sudo = [];
-  const host = (answer) => (command, args) => {
-    sudo.push([command, ...args].join(' '));
-    return { status: 0, stdout: '', stderr: '', timedOut: false, ...answer };
-  };
+test('quiet: the boot starts it beside the build, for a simulator the action booted, and waits for nothing', () => {
   const listed = { list: { stdout: JSON.stringify(listing()) }, create: { stdout: 'NEW-UDID\n' } };
+  const hosted = fakeHost();
+  const result = captured(() => boot({ DEVICE_NAME: '', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_TEMP: '/tmp/runner' },
+    fakeXcrun(listed).run, hosted));
+  assert.equal(result.ok, true);
+  assert.deepEqual(hosted.ran, []);
+  assert.deepEqual(hosted.started, [
+    { command: SPOTLIGHT_OFF, logFile: '/tmp/runner/ironbee-quiet-simulator.log' },
+    { command: `${process.execPath} ${SCRIPT} quiet NEW-UDID`, logFile: '/tmp/runner/ironbee-quiet-simulator.log' },
+  ]);
+  assert.match(result.printed, /^Turning Spotlight indexing off on this runner, which is thrown away after the job$/m);
+  assert.match(result.printed, /^Once it has booted, the simulator's background services that a verification does not use are stopped /m);
+  assert.match(result.printed, /IRONBEE_KEEP_SIMULATOR_SERVICES=true keeps them$/m);
 
-  const hosted = captured(() => boot({ DEVICE_NAME: '', RUNNER_ENVIRONMENT: 'github-hosted' }, fakeXcrun(listed).run, host({})));
-  assert.equal(hosted.ok, true);
-  assert.deepEqual(sudo, ['sudo -n mdutil -a -i off']);
-  assert.match(hosted.printed, /^Spotlight indexing is off on this runner, which is thrown away after the job$/m);
+  // A self-hosted runner's Spotlight is its own.
+  const own = fakeHost();
+  const quiet = captured(() => boot({ DEVICE_NAME: '', RUNNER_ENVIRONMENT: 'self-hosted' }, fakeXcrun(listed).run, own));
+  assert.deepEqual(own.started.map((one) => one.command), [`${process.execPath} ${SCRIPT} quiet NEW-UDID`]);
+  assert.doesNotMatch(quiet.printed, /Spotlight/);
 
-  sudo.length = 0;
-  const own = captured(() => boot({ DEVICE_NAME: '', RUNNER_ENVIRONMENT: 'self-hosted' }, fakeXcrun(listed).run, host({})));
-  assert.equal(own.ok, true);
-  assert.deepEqual(sudo, []);
-  assert.doesNotMatch(own.printed, /Spotlight/);
+  const kept = fakeHost();
+  const asked = captured(() => boot({ DEVICE_NAME: '', IRONBEE_KEEP_SIMULATOR_SERVICES: 'true' }, fakeXcrun(listed).run, kept));
+  assert.deepEqual(kept.started, []);
+  assert.doesNotMatch(asked.printed, /background services/);
 
-  const refused = captured(() => boot({ DEVICE_NAME: '', RUNNER_ENVIRONMENT: 'github-hosted' }, fakeXcrun(listed).run,
-    host({ status: 1, stderr: 'sudo: a password is required\n' })));
+  // One booted before the action is left as it is.
+  const devices = { [`${RUNTIME}26-2`]: [device('KEPT', 'iPhone 17', 'Booted')] };
+  const others = fakeHost();
+  captured(() => boot({ DEVICE_NAME: 'iPhone 17', RUNNER_ENVIRONMENT: 'github-hosted' },
+    fakeXcrun({ list: { stdout: JSON.stringify(listing(devices)) } }).run, others));
+  assert.deepEqual(others.started.map((one) => one.command), [SPOTLIGHT_OFF]);
+
+  const refusing = fakeHost({ start: { error: 'it did not start' } });
+  const refused = captured(() => boot({ DEVICE_NAME: '', RUNNER_ENVIRONMENT: 'github-hosted' }, fakeXcrun(listed).run, refusing));
   assert.equal(refused.ok, true);
-  assert.match(refused.printed, /^Spotlight indexing stays on, on this runner: sudo: a password is required$/m);
+  assert.match(refused.printed, /^Spotlight indexing stays on, on this runner: it did not start$/m);
+  assert.match(refused.printed, /^The simulator's background services stay running: it did not start$/m);
   assert.match(refused.outputs, /^booted=true$/m);
+});
+
+test('quiet: the wait prints what it said, when it said anything', () => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'quiet-log-'));
+  const said = path.join(folder, 'said.log');
+  fs.writeFileSync(said, '\tIndexing disabled.\nStopped 3 of the simulator\'s background services\n');
+  const xcrun = timedXcrun([[1_000, 1_000]]);
+  const result = captured(() => wait('NEW-UDID', xcrun.run, { booted: true, quietLog: said, clock: xcrun.clock }));
+  assert.equal(result.ok, true);
+  assert.match(result.printed, /^::group::What quieted the runner and the simulator while the application built\nIndexing disabled\.\nStopped 3 of the simulator's background services\n::endgroup::$/m);
+
+  for (const quietLog of [path.join(folder, 'none.log'), null]) {
+    const silent = timedXcrun([[1_000, 1_000]]);
+    const nothing = captured(() => wait('NEW-UDID', silent.run, { booted: true, quietLog, clock: silent.clock }));
+    assert.equal(nothing.ok, true);
+    assert.doesNotMatch(nothing.printed, /::group::/);
+  }
+});
+
+test('quiet: the entry point stops the services, and is no failure when it cannot', () => {
+  const host = fakeHost();
+  const xcrun = fakeXcrun({ spawn: { stdout: SERVICES } });
+  assert.equal(captured(() => main(['quiet', 'NEW-UDID'], {}, xcrun.run, host)).ok, true);
+  assert.deepEqual(host.ran, [STOP_SERVICES]);
+  const failing = fakeXcrun({ bootstatus: { status: 1, stderr: 'Device failed to boot\n' } });
+  assert.equal(captured(() => main(['quiet', 'NEW-UDID'], {}, failing.run, fakeHost())).ok, true);
 });
 
 // ─── The entry points, as the steps run them ─────────────────────────────────
@@ -551,7 +587,8 @@ function entry(args, xcrun, env = {}) {
 
 test('entry: boot and wait run simctl, write the outputs, and exit 1 on a failure', () => {
   const xcrun = stubXcrun(listing());
-  const booted = entry(['boot'], xcrun, { DEVICE_NAME: 'iPhone 16' });
+  // The quieting would run beside this test, and its calls land in the list at any time.
+  const booted = entry(['boot'], xcrun, { DEVICE_NAME: 'iPhone 16', IRONBEE_KEEP_SIMULATOR_SERVICES: 'true' });
   assert.equal(booted.status, 0, booted.stdout);
   assert.equal(booted.outputs, 'udid=MADE-UDID\nname=iPhone 16\nos=iOS 18.5\nbooted=true\n');
   const waited = entry(['wait', 'MADE-UDID'], xcrun);

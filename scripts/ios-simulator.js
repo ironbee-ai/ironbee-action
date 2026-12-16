@@ -7,17 +7,19 @@
 // test file asks it without Xcode. The entry points at the bottom run `simctl`
 // through a runner the tests replace, and write the step's outputs.
 //
-//   node ios-simulator.js boot          choose one, make it when needed, start its boot
+//   node ios-simulator.js boot          choose one, make it when needed, start its boot,
+//                                       and start `quiet` beside it, not waited for
+//   node ios-simulator.js quiet <udid>  once it has booted, stop its background services
+//                                       a verification does not use
 //   node ios-simulator.js wait <udid>   wait until that simulator has finished booting,
-//                                       and settled when this action booted it, its
-//                                       background services stopped first
+//                                       and settled when this action booted it
 
 'use strict';
 
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 
 const IOS_RUNTIME_PREFIX = 'com.apple.CoreSimulator.SimRuntime.iOS-';
 
@@ -35,8 +37,11 @@ const PROBE_TIMEOUT_MS = 10_000;
 const SETTLED_PROBE_MS = 2_000;
 // One quick answer comes in the middle of a busy stretch too.
 const SETTLED_ROUNDS = 3;
-const SPOTLIGHT_TIMEOUT_MS = 60_000;
-const QUIET_TIMEOUT_MS = 60_000;
+const QUIET_LIST_TIMEOUT_MS = 60_000;
+const QUIET_STOP_TIMEOUT_MS = 300_000;
+/** How many of the services are stopped at once: each stop is an Xcode command of its own. */
+const QUIET_PARALLEL = 4;
+const QUIET_LOG = 'ironbee-quiet-simulator.log';
 
 /**
  * The simulator's services a verification does not use, which keep a small
@@ -268,15 +273,34 @@ function runXcrun(args, timeoutMs) {
   };
 }
 
-/** Runs a command of the runner's own, its output captured. */
-function runHost(command, args, timeoutMs) {
-  const result = spawnSync(command, args, { encoding: 'utf8', timeout: timeoutMs });
-  return {
-    status: result.status,
-    stdout: result.stdout || '',
-    stderr: result.stderr || (result.error ? result.error.message : ''),
-    timedOut: Boolean(result.error && result.error.code === 'ETIMEDOUT'),
-  };
+/** The runner's own commands: one run and waited for, one started and left to itself. */
+const realHost = {
+  run(command, args, { timeoutMs, input } = {}) {
+    const result = spawnSync(command, args, { encoding: 'utf8', timeout: timeoutMs, input });
+    return {
+      status: result.status,
+      stdout: result.stdout || '',
+      stderr: result.stderr || (result.error ? result.error.message : ''),
+      timedOut: Boolean(result.error && result.error.code === 'ETIMEDOUT'),
+    };
+  },
+  // Detached, its output to a file: it outlives this step, and holds none of the step's streams open.
+  start(command, args, logFile) {
+    const fd = fs.openSync(logFile, 'a');
+    try {
+      const child = spawn(command, args, { detached: true, stdio: ['ignore', fd, fd] });
+      child.on('error', () => {});
+      child.unref();
+      return { error: child.pid === undefined ? 'it did not start' : null };
+    } finally {
+      fs.closeSync(fd);
+    }
+  },
+};
+
+/** Where what quiets the runner and the simulator writes what it did, for the wait to print. */
+function quietLogFile(env) {
+  return path.join(String(env.RUNNER_TEMP || os.tmpdir()), QUIET_LOG);
 }
 
 /** The last line a failed `xcrun` said, its error stream first. */
@@ -355,46 +379,83 @@ function boot(env, run, host = null) {
     console.log(`The ${choice.name} simulator on ${choice.os} (${udid}) is ${choice.state.toLowerCase()} already`);
   }
   writeOutputs({ udid, name: choice.name, os: choice.os, booted: booted ? 'true' : 'false' });
-  quietRunner(env, host);
+  startQuiet(env, udid, booted, host);
   return true;
 }
 
 /**
- * Turns the runner's own Spotlight indexing off, on a GitHub-hosted runner
- * only: a fresh one indexes its whole disk while the simulator boots. A
- * self-hosted runner's setting is never changed. A failure is said and passed over.
+ * Starts what quiets the runner and the simulator, and waits for neither: the
+ * build runs meanwhile, on a runner that is calmer for it. The runner's own
+ * Spotlight indexing is turned off on a GitHub-hosted runner only, where a
+ * fresh one indexes its whole disk; a self-hosted runner's setting is never
+ * changed. A simulator this action booted has its services stopped.
  */
-function quietRunner(env, host) {
-  if (host === null || !githubHosted(env)) {
+function startQuiet(env, udid, booted, host) {
+  if (host === null) {
     return;
   }
-  const result = host('sudo', ['-n', 'mdutil', '-a', '-i', 'off'], SPOTLIGHT_TIMEOUT_MS);
-  console.log(result.status === 0
-    ? 'Spotlight indexing is off on this runner, which is thrown away after the job'
-    : `Spotlight indexing stays on, on this runner: ${complaint(result)}`);
+  const logFile = quietLogFile(env);
+  if (githubHosted(env)) {
+    const asked = host.start('sudo', ['-n', 'mdutil', '-a', '-i', 'off'], logFile);
+    console.log(asked.error === null
+      ? 'Turning Spotlight indexing off on this runner, which is thrown away after the job'
+      : `Spotlight indexing stays on, on this runner: ${asked.error}`);
+  }
+  if (booted && env[KEEP_SERVICES_ENV] !== 'true') {
+    const asked = host.start(process.execPath, [__filename, 'quiet', udid], logFile);
+    console.log(asked.error === null
+      ? `Once it has booted, the simulator's background services that a verification does not use are stopped `
+        + `(search, Siri, suggestions, media analysis, reports, content downloads). ${KEEP_SERVICES_ENV}=true keeps them`
+      : `The simulator's background services stay running: ${asked.error}`);
+  }
 }
 
 /**
- * Stops the booted simulator's services a verification does not use, until
- * its next boot. A failure is said and passed over: the run goes on.
+ * Once the simulator has booted, stops its services a verification does not
+ * use, until its next boot. It says what it did, and never fails the run.
  */
-function quietSimulator(udid, run) {
-  const listed = run(['simctl', 'spawn', udid, 'launchctl', 'list'], QUIET_TIMEOUT_MS);
+function quietSimulator(udid, run, host, clock = realClock) {
+  const kept = 'The simulator\'s background services stay running';
+  const booted = run(['simctl', 'bootstatus', udid], WAIT_TIMEOUT_MS);
+  if (booted.status !== 0) {
+    console.log(`${kept}: it did not finish booting: ${complaint(booted)}`);
+    return;
+  }
+  const listed = run(['simctl', 'spawn', udid, 'launchctl', 'list'], QUIET_LIST_TIMEOUT_MS);
   if (listed.status !== 0) {
-    console.log(`The simulator's background services stay running: launchctl list said ${complaint(listed)}`);
+    console.log(`${kept}: launchctl list said ${complaint(listed)}`);
     return;
   }
   const labels = servicesToQuiet(listed.stdout);
   if (labels.length === 0) {
+    console.log(`${kept}: it has none of those a verification does not use`);
     return;
   }
-  // One spawn for all of them: each one costs seconds on a busy runner.
-  const stopped = run(['simctl', 'spawn', udid, '/bin/sh', '-c',
-    'for label in "$@"; do launchctl remove "$label"; done', 'sh', ...labels], QUIET_TIMEOUT_MS);
+  const started = clock.now();
+  // One Xcode command a service: the simulator has no shell to stop them all in one.
+  const stopped = host.run('xargs', ['-P', String(QUIET_PARALLEL), '-n', '1',
+    'xcrun', 'simctl', 'spawn', udid, 'launchctl', 'remove'],
+  { timeoutMs: QUIET_STOP_TIMEOUT_MS, input: `${labels.join('\n')}\n` });
+  const took = `${String(Math.round((clock.now() - started) / 1000))} s`;
   console.log(stopped.status === 0
-    ? `Stopped ${String(labels.length)} of the simulator's background services that a verification does not use `
-      + `(search, Siri, suggestions, media analysis, reports, content downloads). ${KEEP_SERVICES_ENV}=true keeps them`
-    : `The simulator's background services stay running: ${complaint(stopped)}`);
+    ? `Stopped ${String(labels.length)} of the simulator's background services that a verification does not use, in ${took}`
+    : `Not all ${String(labels.length)} of the simulator's background services that a verification does not use `
+      + `were stopped, in ${took}: ${complaint(stopped)}`);
+}
+
+/** What the quieting started at the boot has said so far, in a group of the log. */
+function printQuietLog(logFile) {
+  let said = '';
+  try {
+    said = fs.readFileSync(logFile, 'utf8').trim();
+  } catch {
+    return;
+  }
+  if (said !== '') {
+    console.log('::group::What quieted the runner and the simulator while the application built');
+    console.log(said);
+    console.log('::endgroup::');
+  }
 }
 
 /** The Xcode commands the CLI's device bridge runs on the runner while a device is driven. */
@@ -421,8 +482,9 @@ function seconds(ms) {
  * probe takes is read, not what it answers: an Xcode without the command
  * refuses as fast.
  */
-function settle(udid, run, clock, started = clock.now()) {
+function settle(udid, run, clock) {
   const displaysFile = path.join(os.tmpdir(), `ironbee-settle-${udid}.json`);
+  const started = clock.now();
   const by = started + SETTLE_WAIT_MS;
   let quickRounds = 0;
   let slowest = 0;
@@ -460,10 +522,10 @@ const realClock = {
 
 /**
  * Waits until the simulator has finished booting, and for one this action
- * booted until the runner has settled, its background services stopped first
- * when `quiet`. Returns false after printing the error.
+ * booted until the runner has settled, after printing what quieted it.
+ * Returns false after printing the error.
  */
-function wait(udid, run, { booted = false, quiet = false, clock = realClock } = {}) {
+function wait(udid, run, { booted = false, quietLog = null, clock = realClock } = {}) {
   if (!String(udid || '').trim()) {
     console.log('::error::no simulator to wait for: the step that boots it gave none');
     return false;
@@ -481,12 +543,10 @@ function wait(udid, run, { booted = false, quiet = false, clock = realClock } = 
     return true;
   }
 
-  // The stopping is inside the settle's bound, so the wait's bound holds.
-  const settling = clock.now();
-  if (quiet) {
-    quietSimulator(udid, run);
+  if (quietLog !== null) {
+    printQuietLog(quietLog);
   }
-  const { settled, waitedMs, slowestMs } = settle(udid, run, clock, settling);
+  const { settled, waitedMs, slowestMs } = settle(udid, run, clock);
   if (!settled) {
     console.log(bootedLine);
     console.log(`::warning::the runner's Xcode commands still took up to ${seconds(slowestMs)} s after `
@@ -504,18 +564,23 @@ function main(argv, env, run, host = null) {
     return boot(env, run, host);
   }
   if (command === 'wait') {
-    return wait(udid, run, { booted: env.DEVICE_BOOTED === 'true', quiet: env[KEEP_SERVICES_ENV] !== 'true' });
+    return wait(udid, run, { booted: env.DEVICE_BOOTED === 'true', quietLog: quietLogFile(env) });
   }
-  console.log('::error::usage: ios-simulator.js boot | wait <udid>');
+  if (command === 'quiet' && host !== null) {
+    quietSimulator(udid, run, host);
+    return true;
+  }
+  console.log('::error::usage: ios-simulator.js boot | quiet <udid> | wait <udid>');
   return false;
 }
 
 module.exports = {
-  chooseSimulator, iosRuntimes, newestIphone, needsBoot, isQuick, servicesToQuiet, boot, wait, main, WAIT_BOUND_MINUTES,
+  chooseSimulator, iosRuntimes, newestIphone, needsBoot, isQuick, servicesToQuiet, quietSimulator, quietLogFile, boot, wait, main,
+  WAIT_BOUND_MINUTES,
 };
 
 if (require.main === module) {
-  if (!main(process.argv.slice(2), process.env, runXcrun, runHost)) {
+  if (!main(process.argv.slice(2), process.env, runXcrun, realHost)) {
     process.exitCode = 1;
   }
 }

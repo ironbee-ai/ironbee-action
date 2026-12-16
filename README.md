@@ -119,13 +119,15 @@ jobs:
   on-device models, media analysis, reports, content downloads. On a small
   hosted runner they hold the processors for as long as the simulator is up,
   and the run and its recording are slower for it. For a simulator it booted,
-  the action stops them until the simulator's next boot. Nothing your
-  application may call is stopped: not push, iCloud, accounts, the calendar,
-  reminders, Health, Home, Wallet, the stores, location or background tasks.
-  A workflow that verifies Siri or Spotlight itself sets
-  `IRONBEE_KEEP_SIMULATOR_SERVICES: true` in its `env`, and they are left
-  running. On a GitHub-hosted runner the action also turns the runner's own
-  Spotlight indexing off. A self-hosted runner's setting is never changed.
+  the action stops them until the simulator's next boot, as soon as the boot
+  has finished and while your application builds, and the wait prints what
+  was stopped. Nothing your application may call is stopped: not push,
+  iCloud, accounts, the calendar, reminders, Health, Home, Wallet, the stores,
+  location or background tasks. A workflow that verifies Siri or Spotlight
+  itself sets `IRONBEE_KEEP_SIMULATOR_SERVICES: true` in its job's `env`, and
+  they are left running. On a GitHub-hosted runner the action also turns the
+  runner's own Spotlight indexing off. A self-hosted runner's setting is
+  never changed.
 - **The application.** `app_path` is the `.app` the build writes for the
   simulator, relative to `working_directory`. `app_id` is its bundle id, read
   from the build when empty. With `app_id` alone nothing is installed, so the
